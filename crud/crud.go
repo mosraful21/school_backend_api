@@ -654,10 +654,10 @@ func (h *Handler[T, C, U]) List(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	order := "ASC"
-	if strings.EqualFold(q.Get("order"), "desc") {
-		order = "DESC"
-	} else if v := q.Get("order"); v != "" && !strings.EqualFold(v, "asc") {
+	order := "DESC"
+	if strings.EqualFold(q.Get("order"), "asc") {
+		order = "ASC"
+	} else if v := q.Get("order"); v != "" && !strings.EqualFold(v, "desc") {
 		utils.Error(w, http.StatusBadRequest, "order must be asc or desc")
 		return
 	}
