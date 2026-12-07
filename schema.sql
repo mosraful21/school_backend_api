@@ -276,28 +276,48 @@ CREATE TABLE
 CREATE TABLE
   IF NOT EXISTS `exams` (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    academic_year_id BIGINT UNSIGNED NOT NULL,
-    class_id BIGINT UNSIGNED NOT NULL,
     title VARCHAR(150) NOT NULL,
-    exam_type TINYINT UNSIGNED NOT NULL DEFAULT 1,
+    academic_year_id BIGINT UNSIGNED NOT NULL,
+    exam_type TINYINT UNSIGNED NOT NULL,
     start_date BIGINT NULL,
-    status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3)),
+    routine JSON NULL,
     result_status TINYINT UNSIGNED NOT NULL DEFAULT 2 CHECK (result_status IN (1, 2)),
-    result_published_at BIGINT NULL,
+    status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3)),
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
-    UNIQUE KEY uq_exam_name (academic_year_id, class_id, title),
-    UNIQUE KEY uq_exam_id_year_class (id, academic_year_id, class_id),
-    INDEX idx_exam_class_status (class_id, academic_year_id, status),
-    INDEX idx_exam_dates (start_date),
-    CONSTRAINT fk_exam_year FOREIGN KEY (academic_year_id) REFERENCES `academic_sessions` (id) ON DELETE RESTRICT,
-    CONSTRAINT fk_exam_class FOREIGN KEY (class_id) REFERENCES `classes` (id) ON DELETE RESTRICT
+    UNIQUE KEY uq_exam_name (academic_year_id, title),
+    UNIQUE KEY uq_exam_id_year (id, academic_year_id),
+    INDEX idx_exam_year_status (academic_year_id, status),
+    INDEX idx_exam_start_date (start_date),
+    CONSTRAINT fk_exam_year FOREIGN KEY (academic_year_id) REFERENCES academic_sessions (id) ON DELETE RESTRICT
+  ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+
+CREATE TABLE
+  IF NOT EXISTS `exam_classes` (
+    id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    exam_id BIGINT UNSIGNED NOT NULL,
+    academic_year_id BIGINT UNSIGNED NOT NULL,
+    class_id BIGINT UNSIGNED NOT NULL,
+    section_id BIGINT UNSIGNED NULL,
+    group_id BIGINT UNSIGNED NULL,
+    section_key BIGINT UNSIGNED GENERATED ALWAYS AS (IFNULL (section_id, 0)) STORED,
+    group_key BIGINT UNSIGNED GENERATED ALWAYS AS (IFNULL (group_id, 0)) STORED,
+    status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3)),
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE KEY uq_exam_class_scope (exam_id, class_id, section_key, group_key),
+    UNIQUE KEY uq_exam_class_id_year_class (id, academic_year_id, class_id),
+    INDEX idx_exam_classes_class (exam_id, class_id, status),
+    CONSTRAINT fk_exam_classes_exam FOREIGN KEY (exam_id, academic_year_id) REFERENCES exams (id, academic_year_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_exam_classes_class FOREIGN KEY (class_id) REFERENCES classes (id) ON DELETE RESTRICT,
+    CONSTRAINT fk_exam_classes_section FOREIGN KEY (section_id, class_id) REFERENCES sections (id, class_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_exam_classes_group FOREIGN KEY (group_id, class_id) REFERENCES `groups` (id, class_id) ON DELETE RESTRICT
   ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE
   IF NOT EXISTS `exam_subjects` (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-    exam_id BIGINT UNSIGNED NOT NULL,
+    exam_class_id BIGINT UNSIGNED NOT NULL,
     academic_year_id BIGINT UNSIGNED NOT NULL,
     class_id BIGINT UNSIGNED NOT NULL,
     subject_id BIGINT UNSIGNED NOT NULL,
@@ -310,11 +330,11 @@ CREATE TABLE
     status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3)),
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
-    UNIQUE KEY uq_exam_subject (exam_id, subject_id),
+    UNIQUE KEY uq_exam_class_subject (exam_class_id, subject_id),
     UNIQUE KEY uq_exam_subject_id_year_class (id, academic_year_id, class_id),
     INDEX idx_exam_subject_subject (subject_id, class_id),
-    CONSTRAINT fk_exam_subject_exam FOREIGN KEY (exam_id, academic_year_id, class_id) REFERENCES `exams` (id, academic_year_id, class_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_exam_subject_subject FOREIGN KEY (subject_id, class_id) REFERENCES `subjects` (id, class_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_exam_subject_class FOREIGN KEY (exam_class_id, academic_year_id, class_id) REFERENCES exam_classes (id, academic_year_id, class_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_exam_subject_subject FOREIGN KEY (subject_id, class_id) REFERENCES subjects (id, class_id) ON DELETE RESTRICT,
     CHECK (written_full_marks >= 0),
     CHECK (
       written_pass_marks >= 0
@@ -344,47 +364,53 @@ CREATE TABLE
     practical_marks DECIMAL(8, 2) NOT NULL DEFAULT 0,
     total_obtained_marks DECIMAL(8, 2) GENERATED ALWAYS AS (written_marks + mcq_marks + practical_marks) STORED,
     grade_point DECIMAL(3, 2) NULL CHECK (
-      grade_point >= 0
-      AND grade_point <= 5
+      grade_point IS NULL
+      OR grade_point BETWEEN 0 AND 5
     ),
+    letter_grade VARCHAR(5) NULL,
+    pass_status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (pass_status IN (1, 2)),
     entered_by BIGINT UNSIGNED NOT NULL,
     updated_by BIGINT UNSIGNED NULL,
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     UNIQUE KEY uq_exam_student_result (exam_subject_id, student_history_id),
     INDEX idx_result_student (student_history_id),
-    INDEX idx_result_class_exam (class_id, academic_year_id),
-    CONSTRAINT fk_result_exam_subject FOREIGN KEY (exam_subject_id, academic_year_id, class_id) REFERENCES `exam_subjects` (id, academic_year_id, class_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_result_student_history FOREIGN KEY (student_history_id, academic_year_id, class_id) REFERENCES `student_history` (id, academic_year_id, class_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_result_entered_by FOREIGN KEY (entered_by) REFERENCES `admin` (id) ON DELETE RESTRICT,
-    CONSTRAINT fk_result_updated_by FOREIGN KEY (updated_by) REFERENCES `admin` (id) ON DELETE SET NULL
+    INDEX idx_result_class (class_id, academic_year_id),
+    CONSTRAINT fk_result_exam_subject FOREIGN KEY (exam_subject_id, academic_year_id, class_id) REFERENCES exam_subjects (id, academic_year_id, class_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_result_student FOREIGN KEY (student_history_id, academic_year_id, class_id) REFERENCES student_history (id, academic_year_id, class_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_result_entered_by FOREIGN KEY (entered_by) REFERENCES admin (id) ON DELETE RESTRICT,
+    CONSTRAINT fk_result_updated_by FOREIGN KEY (updated_by) REFERENCES admin (id) ON DELETE SET NULL,
+    CHECK (written_marks >= 0),
+    CHECK (mcq_marks >= 0),
+    CHECK (practical_marks >= 0)
   ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE
   IF NOT EXISTS `exam_final_results` (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     exam_id BIGINT UNSIGNED NOT NULL,
+    exam_class_id BIGINT UNSIGNED NOT NULL,
     academic_year_id BIGINT UNSIGNED NOT NULL,
     class_id BIGINT UNSIGNED NOT NULL,
     student_history_id BIGINT UNSIGNED NOT NULL,
     roll_number INT UNSIGNED NOT NULL,
     student_name VARCHAR(100) NOT NULL,
-    class_name VARCHAR(100) NOT NULL,
-    section_name VARCHAR(50) NULL,
-    group_name VARCHAR(50) NULL,
     subject_results JSON NOT NULL,
-    total_full_marks DECIMAL(8, 2) NOT NULL DEFAULT 0,
-    total_obtained_marks DECIMAL(8, 2) NOT NULL DEFAULT 0 CHECK (total_obtained_marks >= 0),
-    gpa DECIMAL(3, 2) NOT NULL DEFAULT 0 CHECK (
-      gpa >= 0
-      AND gpa <= 5
-    ),
+    total_full_marks DECIMAL(10, 2) NOT NULL DEFAULT 0,
+    total_obtained_marks DECIMAL(10, 2) NOT NULL DEFAULT 0,
+    gpa DECIMAL(3, 2) NOT NULL DEFAULT 0,
+    grade VARCHAR(5) NOT NULL DEFAULT 'F',
     pass_status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (pass_status IN (1, 2)),
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
-    UNIQUE KEY uq_final_exam_student (exam_id, student_history_id),
-    INDEX idx_final_class_exam (class_id, academic_year_id, exam_id),
-    INDEX idx_final_roll (exam_id, roll_number),
-    CONSTRAINT fk_final_exam FOREIGN KEY (exam_id, academic_year_id, class_id) REFERENCES `exams` (id, academic_year_id, class_id) ON DELETE RESTRICT,
-    CONSTRAINT fk_final_student_history FOREIGN KEY (student_history_id, academic_year_id, class_id) REFERENCES `student_history` (id, academic_year_id, class_id) ON DELETE RESTRICT
+    UNIQUE KEY uq_final_exam_student (exam_class_id, student_history_id),
+    INDEX idx_final_exam_class (exam_id, class_id, academic_year_id),
+    INDEX idx_final_roll (exam_class_id, roll_number),
+    INDEX idx_final_grade (exam_id, grade),
+    CONSTRAINT fk_final_exam_class FOREIGN KEY (exam_class_id, academic_year_id, class_id) REFERENCES exam_classes (id, academic_year_id, class_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_final_student FOREIGN KEY (student_history_id, academic_year_id, class_id) REFERENCES student_history (id, academic_year_id, class_id) ON DELETE RESTRICT,
+    CHECK (total_full_marks >= 0),
+    CHECK (total_obtained_marks >= 0),
+    CHECK (total_obtained_marks <= total_full_marks),
+    CHECK (gpa BETWEEN 0 AND 5)
   ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;

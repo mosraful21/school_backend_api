@@ -139,6 +139,22 @@ func Setup(db *sql.DB, cfg *config.Config, redisClient *redis.Client) http.Handl
 			})
 		})
 
+		r.Route("/student-history", func(r chi.Router) {
+			r.Group(func(r chi.Router) {
+				r.Use(auth, allAdminRoles)
+				r.Get("/", studentHistory.GetAll)
+				r.Get("/{id}", studentHistory.GetByID)
+			})
+
+			r.Group(func(r chi.Router) {
+				r.Use(auth, adminAndHeadTeacher)
+				r.Post("/", studentHistory.Create)
+				r.Post("/promote", studentHistory.Promote)
+				r.Put("/{id}", studentHistory.Update)
+				r.Patch("/status/{id}", studentHistory.UpdateStatus)
+			})
+		})
+
 		r.Route("/files", func(r chi.Router) {
 			r.Group(func(r chi.Router) {
 				r.Use(auth, allAdminRoles)
@@ -151,18 +167,34 @@ func Setup(db *sql.DB, cfg *config.Config, redisClient *redis.Client) http.Handl
 			})
 		})
 
-		r.Route("/classes", func(r chi.Router) {
+		r.Route("/academic-sessions", func(r chi.Router) {
 			r.Group(func(r chi.Router) {
-				r.Use(auth, allAdminRoles)
-				r.Post("/", class.Create)
-				r.Get("/", class.GetAll)
-				r.Get("/{id}", class.GetByID)
-				r.Put("/{id}", class.Update)
-				r.Patch("/status/{id}", class.UpdateStatus)
+				r.Use(auth)
+				r.Get("/", academicYear.GetAll)
+				r.Get("/{id}", academicYear.GetByID)
 			})
 
 			r.Group(func(r chi.Router) {
 				r.Use(auth, adminAndHeadTeacher)
+				r.Post("/", academicYear.Create)
+				r.Put("/{id}", academicYear.Update)
+				r.Patch("/status/{id}", academicYear.UpdateStatus)
+				r.Delete("/{id}", academicYear.Delete)
+			})
+		})
+
+		r.Route("/classes", func(r chi.Router) {
+			r.Group(func(r chi.Router) {
+				r.Use(auth, allAdminRoles)
+				r.Get("/", class.GetAll)
+				r.Get("/{id}", class.GetByID)
+			})
+
+			r.Group(func(r chi.Router) {
+				r.Use(auth, adminAndHeadTeacher)
+				r.Post("/", class.Create)
+				r.Put("/{id}", class.Update)
+				r.Patch("/status/{id}", class.UpdateStatus)
 				r.Delete("/{id}", class.Delete)
 			})
 		})
@@ -196,6 +228,22 @@ func Setup(db *sql.DB, cfg *config.Config, redisClient *redis.Client) http.Handl
 				r.Put("/{id}", group.Update)
 				r.Patch("/status/{id}", group.UpdateStatus)
 				r.Delete("/{id}", group.Delete)
+			})
+		})
+
+		r.Route("/subjects", func(r chi.Router) {
+			r.Group(func(r chi.Router) {
+				r.Use(auth)
+				r.Get("/", subject.GetAll)
+				r.Get("/{id}", subject.GetByID)
+			})
+
+			r.Group(func(r chi.Router) {
+				r.Use(auth, adminAndHeadTeacher)
+				r.Post("/", subject.Create)
+				r.Put("/{id}", subject.Update)
+				r.Patch("/status/{id}", subject.UpdateStatus)
+				r.Delete("/{id}", subject.Delete)
 			})
 		})
 
@@ -242,81 +290,6 @@ func Setup(db *sql.DB, cfg *config.Config, redisClient *redis.Client) http.Handl
 			})
 		})
 
-		r.Route("/academic-sessions", func(r chi.Router) {
-			r.Group(func(r chi.Router) {
-				r.Use(auth)
-				r.Get("/", academicYear.GetAll)
-				r.Get("/{id}", academicYear.GetByID)
-			})
-
-			r.Group(func(r chi.Router) {
-				r.Use(auth, adminAndHeadTeacher)
-				r.Post("/", academicYear.Create)
-				r.Put("/{id}", academicYear.Update)
-				r.Patch("/status/{id}", academicYear.UpdateStatus)
-			})
-
-			r.Group(func(r chi.Router) {
-				r.Use(auth, adminOnly)
-				r.Delete("/{id}", academicYear.Delete)
-			})
-		})
-
-		r.Route("/subjects", func(r chi.Router) {
-			r.Group(func(r chi.Router) {
-				r.Use(auth)
-				r.Get("/", subject.GetAll)
-				r.Get("/{id}", subject.GetByID)
-			})
-
-			r.Group(func(r chi.Router) {
-				r.Use(auth, adminAndHeadTeacher)
-				r.Post("/", subject.Create)
-				r.Put("/{id}", subject.Update)
-				r.Patch("/status/{id}", subject.UpdateStatus)
-			})
-
-			r.Group(func(r chi.Router) {
-				r.Use(auth, adminOnly)
-				r.Delete("/{id}", subject.Delete)
-			})
-		})
-
-		r.Route("/student-history", func(r chi.Router) {
-			r.Group(func(r chi.Router) {
-				r.Use(auth, allAdminRoles)
-				r.Get("/", studentHistory.GetAll)
-				r.Get("/{id}", studentHistory.GetByID)
-			})
-
-			r.Group(func(r chi.Router) {
-				r.Use(auth, adminAndHeadTeacher)
-				r.Post("/", studentHistory.Create)
-				r.Post("/promote", studentHistory.Promote)
-				r.Put("/{id}", studentHistory.Update)
-				r.Patch("/status/{id}", studentHistory.UpdateStatus)
-			})
-		})
-
-		r.Route("/attendances", func(r chi.Router) {
-			r.Group(func(r chi.Router) {
-				r.Use(auth, studentOnly)
-				r.Get("/me", attendance.GetMine)
-			})
-
-			r.Group(func(r chi.Router) {
-				r.Use(auth, allAdminRoles)
-				r.Post("/", attendance.Create)
-				r.Get("/", attendance.GetAll)
-				r.Get("/records", attendance.GetRecords)
-				r.Patch("/records/{id}", attendance.UpdateRecord)
-				r.Patch("/status/{id}", attendance.UpdateStatus)
-				r.Get("/{id}", attendance.GetByID)
-				r.Put("/{id}/records", attendance.MarkRecords)
-				r.Delete("/{id}", attendance.Delete)
-			})
-		})
-
 		r.Route("/exams", func(r chi.Router) {
 			r.Group(func(r chi.Router) {
 				r.Use(auth, studentOnly)
@@ -348,6 +321,25 @@ func Setup(db *sql.DB, cfg *config.Config, redisClient *redis.Client) http.Handl
 			r.Group(func(r chi.Router) {
 				r.Use(auth, adminOnly)
 				r.Delete("/{id}", exam.Delete)
+			})
+		})
+
+		r.Route("/attendances", func(r chi.Router) {
+			r.Group(func(r chi.Router) {
+				r.Use(auth, studentOnly)
+				r.Get("/me", attendance.GetMine)
+			})
+
+			r.Group(func(r chi.Router) {
+				r.Use(auth, allAdminRoles)
+				r.Post("/", attendance.Create)
+				r.Get("/", attendance.GetAll)
+				r.Get("/records", attendance.GetRecords)
+				r.Patch("/records/{id}", attendance.UpdateRecord)
+				r.Patch("/status/{id}", attendance.UpdateStatus)
+				r.Get("/{id}", attendance.GetByID)
+				r.Put("/{id}/records", attendance.MarkRecords)
+				r.Delete("/{id}", attendance.Delete)
 			})
 		})
 	})
