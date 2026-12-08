@@ -3,19 +3,18 @@ package models
 import "encoding/json"
 
 type Exam struct {
-	ID                int64  `json:"id"`
-	AcademicYearID    int64  `json:"academic_year_id"`
-	AcademicYearName  string `json:"academic_year_name"`
-	ClassID           int64  `json:"class_id"`
-	ClassName         string `json:"class_name"`
-	Title             string `json:"title"`
-	ExamType          int    `json:"exam_type"`
-	StartDate         *int64 `json:"start_date"`
-	Status            int    `json:"status"`
-	ResultStatus      int    `json:"result_status"`
-	ResultPublishedAt *int64 `json:"result_published_at"`
-	CreatedAt         int64  `json:"created_at"`
-	UpdatedAt         int64  `json:"updated_at"`
+	ID               int64       `json:"id"`
+	AcademicYearID   int64       `json:"academic_year_id"`
+	AcademicYearName string      `json:"academic_year_name"`
+	Classes          []ExamClass `json:"classes,omitempty"`
+	Title            string      `json:"title"`
+	ExamType         int         `json:"exam_type"`
+	StartDate        *int64      `json:"start_date"`
+	Status           int         `json:"status"`
+	ResultStatus     int         `json:"result_status"`
+	Routine          *string     `json:"routine"`
+	CreatedAt        int64       `json:"created_at"`
+	UpdatedAt        int64       `json:"updated_at"`
 }
 
 type ExamCreateRequest struct {
@@ -32,11 +31,31 @@ type ExamUpdateRequest struct {
 	StartDate *int64  `json:"start_date"`
 }
 
+type ExamClass struct {
+	ID             int64  `json:"id"`
+	ExamID         int64  `json:"exam_id"`
+	AcademicYearID int64  `json:"academic_year_id"`
+	ClassID        int64  `json:"class_id"`
+	ClassName      string `json:"class_name"`
+	SectionID      *int64 `json:"section_id"`
+	GroupID        *int64 `json:"group_id"`
+	Status         int    `json:"status"`
+	CreatedAt      int64  `json:"created_at"`
+	UpdatedAt      int64  `json:"updated_at"`
+}
+
+type ExamClassRequest struct {
+	ClassID   int64  `json:"class_id"`
+	SectionID *int64 `json:"section_id"`
+	GroupID   *int64 `json:"group_id"`
+}
+
 type ExamStatusRequest struct {
 	Status int `json:"status"`
 }
 
 type ExamSubject struct {
+	ExamClassID        int64   `json:"exam_class_id"`
 	ID                 int64   `json:"id"`
 	ExamID             int64   `json:"exam_id"`
 	AcademicYearID     int64   `json:"academic_year_id"`
@@ -71,6 +90,9 @@ type ExamSubjectsRequest struct {
 }
 
 type ExamResult struct {
+	ExamClassID      int64    `json:"exam_class_id"`
+	LetterGrade      *string  `json:"letter_grade"`
+	PassStatus       int      `json:"pass_status"`
 	ID               int64    `json:"id"`
 	ExamSubjectID    int64    `json:"exam_subject_id"`
 	SubjectID        int64    `json:"subject_id"`
@@ -102,6 +124,8 @@ type ExamResultsRequest struct {
 }
 
 type ExamFinalResult struct {
+	ExamClassID        int64           `json:"exam_class_id"`
+	Grade              string          `json:"grade"`
 	ID                 int64           `json:"id"`
 	ExamID             int64           `json:"exam_id"`
 	ExamTitle          string          `json:"exam_title"`

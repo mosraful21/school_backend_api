@@ -1,11 +1,18 @@
 package controllers
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"mime"
+	"mime/multipart"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -16,7 +23,10 @@ import (
 	"school-backend-api/utils"
 )
 
-const maxExamSubjects = 50
+const (
+	maxExamSubjects    = 50
+	examRoutinesFolder = "exam-routines"
+)
 
 type ExamController struct {
 	DB  *sql.DB
@@ -32,7 +42,6 @@ func cents(v float64) int64 { return int64(math.Round(v * 100)) }
 const examFrom = `
 	FROM exams e
 	JOIN academic_sessions y ON y.id = e.academic_year_id
-	JOIN classes c ON c.id = e.class_id
 `
 
 const examSelect = `
@@ -40,14 +49,12 @@ const examSelect = `
 		e.id,
 		e.academic_year_id,
 		y.academic_year,
-		e.class_id,
-		c.name,
 		e.title,
 		e.exam_type,
 		e.start_date,
 		e.status,
 		e.result_status,
-		e.result_published_at,
+		e.routine,
 		e.created_at,
 		e.updated_at
 ` + examFrom
@@ -57,14 +64,12 @@ func scanExam(s rowScanner, e *models.Exam) error {
 		&e.ID,
 		&e.AcademicYearID,
 		&e.AcademicYearName,
-		&e.ClassID,
-		&e.ClassName,
 		&e.Title,
 		&e.ExamType,
 		&e.StartDate,
 		&e.Status,
 		&e.ResultStatus,
-		&e.ResultPublishedAt,
+		&e.Routine,
 		&e.CreatedAt,
 		&e.UpdatedAt,
 	)
@@ -74,23 +79,6 @@ func (c *ExamController) loadExam(r *http.Request, id int64) (models.Exam, error
 	var e models.Exam
 	err := scanExam(c.DB.QueryRowContext(r.Context(), examSelect+` WHERE e.id = ?`, id), &e)
 	return e, err
-}
-
-func (c *ExamController) loadExamForAccess(w http.ResponseWriter, r *http.Request, id int64) (models.Exam, bool) {
-	e, err := c.loadExam(r, id)
-	if errors.Is(err, sql.ErrNoRows) {
-		utils.Error(w, http.StatusNotFound, "exam not found")
-		return e, false
-	}
-	if err != nil {
-		utils.Error(w, http.StatusInternalServerError, "failed to fetch exam")
-		return e, false
-	}
-	if err := requireClassAccess(r.Context(), c.DB, middleware.ID(r), middleware.Role(r), e.ClassID); err != nil {
-		writeHTTPError(w, err)
-		return e, false
-	}
-	return e, true
 }
 
 func cleanTitle(v string) (string, error) {
@@ -110,7 +98,6 @@ func (c *ExamController) GetAll(w http.ResponseWriter, r *http.Request) {
 
 	for _, f := range []struct{ key, column string }{
 		{"academic_year_id", "e.academic_year_id"},
-		{"class_id", "e.class_id"},
 	} {
 		if !addIDFilter(w, r, qb, f.key, f.column) {
 			return
@@ -140,13 +127,20 @@ func (c *ExamController) GetAll(w http.ResponseWriter, r *http.Request) {
 	if params.Search != "" {
 		qb.Add("e.title LIKE ?", "%"+params.Search+"%")
 	}
-	addTeacherScope(r, qb, "e.class_id")
+	scope := utils.NewQueryBuilder()
+	scope.Add("ec.exam_id = e.id")
+	if !addIDFilter(w, r, scope, "class_id", "ec.class_id") {
+		return
+	}
+	addTeacherScope(r, scope, "ec", "", false)
+	if len(scope.Args) > 0 {
+		qb.Add("EXISTS (SELECT 1 FROM exam_classes ec"+scope.Where()+")", scope.Args...)
+	}
 
 	allowedSort := map[string]string{
 		"id":         "e.id",
 		"title":      "e.title",
 		"start_date": "e.start_date",
-		"class_id":   "e.class_id",
 		"created_at": "e.created_at",
 	}
 
@@ -195,8 +189,20 @@ func (c *ExamController) GetByID(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	e, ok := c.loadExamForAccess(w, r, id)
-	if !ok {
+	e, err := c.loadExam(r, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		utils.Error(w, http.StatusNotFound, "exam not found")
+		return
+	}
+	if err == nil {
+		e.Classes, err = c.listExamClasses(r, c.DB, id, 0)
+	}
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "failed to fetch exam")
+		return
+	}
+	if len(e.Classes) == 0 && middleware.Role(r) == config.AdminRoleTeacher {
+		utils.Error(w, http.StatusForbidden, "you do not have access to this exam")
 		return
 	}
 	utils.Success(w, http.StatusOK, "exam fetched successfully", e)
@@ -204,7 +210,11 @@ func (c *ExamController) GetByID(w http.ResponseWriter, r *http.Request) {
 
 func (c *ExamController) Create(w http.ResponseWriter, r *http.Request) {
 	var req models.ExamCreateRequest
-	if !decodeJSON(w, r, &req) {
+	header, ok := c.decodeExamForm(w, r, &req)
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	if !ok {
 		return
 	}
 
@@ -213,8 +223,8 @@ func (c *ExamController) Create(w http.ResponseWriter, r *http.Request) {
 		utils.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.ClassID <= 0 {
-		utils.Error(w, http.StatusBadRequest, "class_id is required")
+	if req.ClassID < 0 {
+		utils.Error(w, http.StatusBadRequest, "invalid class_id")
 		return
 	}
 	examType := 1
@@ -236,23 +246,37 @@ func (c *ExamController) Create(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, err)
 		return
 	}
-	if err := requireActiveClass(ctx, c.DB, req.ClassID); err != nil {
+	routine, err := c.saveExamRoutine(header)
+	if err != nil {
 		writeHTTPError(w, err)
 		return
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			c.removeExamRoutine(routine)
+		}
+	}()
+
+	tx, err := c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		utils.Error(w, http.StatusInternalServerError, "failed to create exam")
+		return
+	}
+	defer tx.Rollback()
 
 	now := time.Now().Unix()
-	res, err := c.DB.ExecContext(ctx,
+	res, err := tx.ExecContext(ctx,
 		`INSERT INTO exams
-			(academic_year_id, class_id, title, exam_type, start_date,
+			(academic_year_id, title, exam_type, start_date, routine,
 			 status, result_status, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		yearID, req.ClassID, title, examType, req.StartDate,
+		yearID, title, examType, req.StartDate, routine,
 		config.StatusActive, config.ResultUnpublished, now, now,
 	)
 	if err != nil {
 		if _, dup := isDuplicate(err); dup {
-			utils.Error(w, http.StatusConflict, "an exam with this title already exists for this class and year")
+			utils.Error(w, http.StatusConflict, "an exam with this title already exists for this academic year")
 			return
 		}
 		utils.Error(w, http.StatusInternalServerError, "failed to create exam")
@@ -265,6 +289,17 @@ func (c *ExamController) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.ClassID > 0 {
+		if err := insertExamClass(ctx, tx, id, yearID, models.ExamClassRequest{ClassID: req.ClassID}); err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "failed to create exam")
+		return
+	}
+	committed = true
 	e, err := c.loadExam(r, id)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "exam created but could not be loaded")
@@ -280,7 +315,11 @@ func (c *ExamController) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req models.ExamUpdateRequest
-	if !decodeJSON(w, r, &req) {
+	header, ok := c.decodeExamForm(w, r, &req)
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	if !ok {
 		return
 	}
 
@@ -312,29 +351,55 @@ func (c *ExamController) Update(w http.ResponseWriter, r *http.Request) {
 		sets = append(sets, "start_date = ?")
 		args = append(args, nullIfZero(req.StartDate))
 	}
-	if len(sets) == 0 {
+	if len(sets) == 0 && header == nil {
 		utils.Error(w, http.StatusBadRequest, "nothing to update")
 		return
 	}
-
-	sets = append(sets, "updated_at = ?")
-	args = append(args, time.Now().Unix(), id)
-
-	res, err := c.DB.ExecContext(r.Context(),
-		`UPDATE exams SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
+	routine, err := c.saveExamRoutine(header)
 	if err != nil {
-		if _, dup := isDuplicate(err); dup {
-			utils.Error(w, http.StatusConflict, "an exam with this title already exists for this class and year")
-			return
-		}
-		utils.Error(w, http.StatusInternalServerError, "failed to update exam")
+		writeHTTPError(w, err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := c.loadExam(r, id); errors.Is(err, sql.ErrNoRows) {
-			utils.Error(w, http.StatusNotFound, "exam not found")
+	committed := false
+	defer func() {
+		if !committed {
+			c.removeExamRoutine(routine)
+		}
+	}()
+	ctx := r.Context()
+	tx, err := c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	defer tx.Rollback()
+
+	previous, err := lockExamRoutine(ctx, tx, id)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if routine != nil {
+		sets = append(sets, "routine = ?")
+		args = append(args, routine)
+	}
+	sets = append(sets, "updated_at = ?")
+	args = append(args, time.Now().Unix(), id)
+	if _, err := tx.ExecContext(ctx, `UPDATE exams SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...); err != nil {
+		if _, dup := isDuplicate(err); dup {
+			utils.Error(w, http.StatusConflict, "an exam with this title already exists for this academic year")
 			return
 		}
+		writeHTTPError(w, err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	committed = true
+	if routine != nil {
+		c.removeExamRoutine(previous)
 	}
 
 	e, err := c.loadExam(r, id)
@@ -388,37 +453,38 @@ func (c *ExamController) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	res, err := c.DB.ExecContext(r.Context(), `DELETE FROM exams WHERE id = ?`, id)
+	ctx := r.Context()
+	tx, err := c.DB.BeginTx(ctx, nil)
 	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	defer tx.Rollback()
+	routine, err := lockExamRoutine(ctx, tx, id)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM exams WHERE id = ?`, id); err != nil {
 		if isForeignKeyRestrict(err) {
-			utils.Error(w, http.StatusConflict,
-				"exam has subjects, marks or results and cannot be deleted; set its status to inactive instead")
+			utils.Error(w, http.StatusConflict, "exam has assigned classes and cannot be deleted")
 			return
 		}
-		utils.Error(w, http.StatusInternalServerError, "failed to delete exam")
+		writeHTTPError(w, err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		utils.Error(w, http.StatusNotFound, "exam not found")
+	if err := tx.Commit(); err != nil {
+		writeHTTPError(w, err)
 		return
 	}
+	c.removeExamRoutine(routine)
+
 	utils.Success(w, http.StatusOK, "exam deleted successfully", nil)
 }
 
 func (c *ExamController) Publish(w http.ResponseWriter, r *http.Request) {
 	id, ok := parseID(w, r, "exam")
 	if !ok {
-		return
-	}
-
-	var count int
-	if err := c.DB.QueryRowContext(r.Context(),
-		`SELECT COUNT(*) FROM exam_final_results WHERE exam_id = ?`, id).Scan(&count); err != nil {
-		utils.Error(w, http.StatusInternalServerError, "failed to check final results")
-		return
-	}
-	if count == 0 {
-		utils.Error(w, http.StatusConflict, "generate the final results before publishing")
 		return
 	}
 
@@ -434,24 +500,38 @@ func (c *ExamController) Unpublish(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *ExamController) setResultStatus(w http.ResponseWriter, r *http.Request, id int64, status int) {
-	now := time.Now().Unix()
-	var publishedAt any
-	if status == config.ResultPublished {
-		publishedAt = now
-	}
-
-	res, err := c.DB.ExecContext(r.Context(),
-		`UPDATE exams SET result_status = ?, result_published_at = ?, updated_at = ? WHERE id = ?`,
-		status, publishedAt, now, id)
+	tx, err := c.DB.BeginTx(r.Context(), nil)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to update result status")
 		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := c.loadExam(r, id); errors.Is(err, sql.ErrNoRows) {
-			utils.Error(w, http.StatusNotFound, "exam not found")
+	defer tx.Rollback()
+	if _, _, _, err := lockExam(r.Context(), tx, id); err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if status == config.ResultPublished {
+		var count int
+		err := tx.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM exam_final_results fr
+    JOIN exam_classes ec ON ec.id = fr.exam_class_id
+    WHERE ec.exam_id = ? AND ec.status = ?`, id, config.StatusActive).Scan(&count)
+		if err != nil {
+			utils.Error(w, http.StatusInternalServerError, "failed to check final results")
 			return
 		}
+		if count == 0 {
+			utils.Error(w, http.StatusConflict, "generate the final results before publishing")
+			return
+		}
+	}
+	if _, err := tx.ExecContext(r.Context(), `UPDATE exams SET result_status = ?, updated_at = ? WHERE id = ?`,
+		status, time.Now().Unix(), id); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "failed to update result status")
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		utils.Error(w, http.StatusInternalServerError, "failed to update result status")
+		return
 	}
 
 	e, err := c.loadExam(r, id)
@@ -469,7 +549,8 @@ func (c *ExamController) setResultStatus(w http.ResponseWriter, r *http.Request,
 const examSubjectSelect = `
 	SELECT
 		es.id,
-		es.exam_id,
+		ec.exam_id,
+ es.exam_class_id,
 		es.academic_year_id,
 		es.class_id,
 		es.subject_id,
@@ -485,6 +566,7 @@ const examSubjectSelect = `
 		es.created_at,
 		es.updated_at
 	FROM exam_subjects es
+ JOIN exam_classes ec ON ec.id = es.exam_class_id
 	JOIN subjects sub ON sub.id = es.subject_id
 `
 
@@ -492,6 +574,7 @@ func scanExamSubject(s rowScanner, x *models.ExamSubject) error {
 	return s.Scan(
 		&x.ID,
 		&x.ExamID,
+		&x.ExamClassID,
 		&x.AcademicYearID,
 		&x.ClassID,
 		&x.SubjectID,
@@ -509,9 +592,12 @@ func scanExamSubject(s rowScanner, x *models.ExamSubject) error {
 	)
 }
 
-func (c *ExamController) listSubjects(r *http.Request, examID int64) ([]models.ExamSubject, error) {
+func (c *ExamController) listSubjects(r *http.Request, scopeID int64) ([]models.ExamSubject, error) {
+	qb := utils.NewQueryBuilder()
+	qb.Add("es.exam_class_id = ?", scopeID)
+	addTeacherScope(r, qb, "ec", "es.subject_id", false)
 	rows, err := c.DB.QueryContext(r.Context(),
-		examSubjectSelect+` WHERE es.exam_id = ? ORDER BY es.id ASC`, examID)
+		examSubjectSelect+qb.Where()+` ORDER BY es.id ASC`, qb.Args...)
 	if err != nil {
 		return nil, err
 	}
@@ -533,11 +619,11 @@ func (c *ExamController) GetSubjects(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, ok := c.loadExamForAccess(w, r, id); !ok {
+	scope, ok := c.examClassForRequest(w, r, c.DB, id)
+	if !ok {
 		return
 	}
-
-	items, err := c.listSubjects(r, id)
+	items, err := c.listSubjects(r, scope.ID)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to fetch exam subjects")
 		return
@@ -548,10 +634,10 @@ func (c *ExamController) GetSubjects(w http.ResponseWriter, r *http.Request) {
 
 func validateMarksPair(label string, full, pass float64) error {
 	f, p := cents(full), cents(pass)
-	if f < 0 || p < 0 {
+	if full < 0 || pass < 0 {
 		return fmt.Errorf("%s marks cannot be negative", label)
 	}
-	if f > 100000 {
+	if full > 1000 {
 		return fmt.Errorf("%s full marks must not exceed 1000", label)
 	}
 	if p > f {
@@ -615,15 +701,6 @@ func (c *ExamController) SaveSubjects(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	exam, ok := c.loadExamForAccess(w, r, id)
-	if !ok {
-		return
-	}
-	if exam.ResultStatus == config.ResultPublished {
-		utils.Error(w, http.StatusConflict, "results are published; unpublish before changing subjects")
-		return
-	}
-
 	ctx := r.Context()
 	tx, err := c.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -632,12 +709,21 @@ func (c *ExamController) SaveSubjects(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
+	if _, _, ok := lockUnpublishedExam(w, r, tx, id); !ok {
+		return
+	}
+	scope, ok := c.examClassForRequest(w, r, tx, id)
+	if !ok {
+		return
+	}
+
 	now := time.Now().Unix()
 	for _, s := range req.Subjects {
 		var subjectStatus int
+		var groupID *int64
 		err := tx.QueryRowContext(ctx,
-			`SELECT status FROM subjects WHERE id = ? AND class_id = ?`,
-			s.SubjectID, exam.ClassID).Scan(&subjectStatus)
+			`SELECT status, group_id FROM subjects WHERE id = ? AND class_id = ?`,
+			s.SubjectID, scope.ClassID).Scan(&subjectStatus, &groupID)
 		if errors.Is(err, sql.ErrNoRows) {
 			utils.Error(w, http.StatusBadRequest,
 				fmt.Sprintf("subject %d does not belong to this exam's class", s.SubjectID))
@@ -652,6 +738,11 @@ func (c *ExamController) SaveSubjects(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		if groupID != nil && keyOf(scope.GroupID) != *groupID {
+			utils.Error(w, http.StatusBadRequest, fmt.Sprintf("subject %d belongs to a different group", s.SubjectID))
+			return
+		}
+
 		status := config.StatusActive
 		if s.Status != nil {
 			status = *s.Status
@@ -659,7 +750,7 @@ func (c *ExamController) SaveSubjects(w http.ResponseWriter, r *http.Request) {
 
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO exam_subjects
-				(exam_id, academic_year_id, class_id, subject_id,
+				(exam_class_id, academic_year_id, class_id, subject_id,
 				 written_full_marks, written_pass_marks,
 				 mcq_full_marks, mcq_pass_marks,
 				 practical_full_marks, practical_pass_marks,
@@ -674,7 +765,7 @@ func (c *ExamController) SaveSubjects(w http.ResponseWriter, r *http.Request) {
 				practical_pass_marks = VALUES(practical_pass_marks),
 				status = VALUES(status),
 				updated_at = VALUES(updated_at)`,
-			id, exam.AcademicYearID, exam.ClassID, s.SubjectID,
+			scope.ID, scope.AcademicYearID, scope.ClassID, s.SubjectID,
 			s.WrittenFullMarks, s.WrittenPassMarks,
 			s.McqFullMarks, s.McqPassMarks,
 			s.PracticalFullMarks, s.PracticalPassMarks,
@@ -683,6 +774,15 @@ func (c *ExamController) SaveSubjects(w http.ResponseWriter, r *http.Request) {
 			utils.Error(w, http.StatusInternalServerError, "failed to save exam subjects")
 			return
 		}
+		if err := refreshSubjectGrades(ctx, tx, scope.ID, s, middleware.ID(r), now); err != nil {
+			writeHTTPError(w, err)
+			return
+		}
+	}
+
+	if err := invalidateFinalResults(ctx, tx, scope.ID); err != nil {
+		writeHTTPError(w, err)
+		return
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -690,7 +790,7 @@ func (c *ExamController) SaveSubjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	items, err := c.listSubjects(r, id)
+	items, err := c.listSubjects(r, scope.ID)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "subjects saved but could not be loaded")
 		return
@@ -705,35 +805,169 @@ func (c *ExamController) DeleteSubject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var examID int64
-	err := c.DB.QueryRowContext(r.Context(),
-		`SELECT exam_id FROM exam_subjects WHERE id = ?`, id).Scan(&examID)
+	ctx := r.Context()
+	var examID, scopeID int64
+	err := c.DB.QueryRowContext(ctx,
+		`SELECT ec.exam_id, ec.id FROM exam_subjects es JOIN exam_classes ec ON ec.id = es.exam_class_id WHERE es.id = ?`,
+		id).Scan(&examID, &scopeID)
 	if errors.Is(err, sql.ErrNoRows) {
 		utils.Error(w, http.StatusNotFound, "exam subject not found")
 		return
 	}
 	if err != nil {
-		utils.Error(w, http.StatusInternalServerError, "failed to load exam subject")
+		writeHTTPError(w, err)
 		return
 	}
-
-	exam, ok := c.loadExamForAccess(w, r, examID)
-	if !ok {
+	tx, err := c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		writeHTTPError(w, err)
 		return
 	}
-	if exam.ResultStatus == config.ResultPublished {
-		utils.Error(w, http.StatusConflict, "results are published; unpublish before changing subjects")
+	defer tx.Rollback()
+	if _, _, ok := lockUnpublishedExam(w, r, tx, examID); !ok {
 		return
 	}
-
-	if _, err := c.DB.ExecContext(r.Context(), `DELETE FROM exam_subjects WHERE id = ?`, id); err != nil {
-		if isForeignKeyRestrict(err) {
-			utils.Error(w, http.StatusConflict,
-				"marks already exist for this subject; set its status to inactive instead")
-			return
-		}
-		utils.Error(w, http.StatusInternalServerError, "failed to delete exam subject")
+	res, err := tx.ExecContext(ctx, `DELETE FROM exam_subjects WHERE id = ?`, id)
+	if isForeignKeyRestrict(err) {
+		utils.Error(w, http.StatusConflict, "marks already exist for this subject; set its status to inactive instead")
+		return
+	}
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		utils.Error(w, http.StatusNotFound, "exam subject not found")
+		return
+	}
+	if err := invalidateFinalResults(ctx, tx, scopeID); err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeHTTPError(w, err)
 		return
 	}
 	utils.Success(w, http.StatusOK, "exam subject deleted successfully", nil)
+}
+
+func (c *ExamController) decodeExamForm(w http.ResponseWriter, r *http.Request, dst any) (*multipart.FileHeader, bool) {
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType != "multipart/form-data" {
+		return nil, decodeJSON(w, r, dst)
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, c.maxRoutineBytes()+(1<<20))
+	if err := r.ParseMultipartForm(1 << 20); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			utils.Error(w, http.StatusRequestEntityTooLarge, "routine upload is too large")
+		} else {
+			utils.Error(w, http.StatusBadRequest, "invalid multipart form")
+		}
+		return nil, false
+	}
+
+	fields := make(map[string]any, len(r.MultipartForm.Value))
+	for name, values := range r.MultipartForm.Value {
+		if len(values) != 1 {
+			utils.Error(w, http.StatusBadRequest, "each field may appear only once")
+			return nil, false
+		}
+		switch name {
+		case "title":
+			fields[name] = values[0]
+		case "academic_year_id", "class_id", "exam_type", "start_date":
+			n, err := strconv.ParseInt(strings.TrimSpace(values[0]), 10, 64)
+			if err != nil {
+				utils.Error(w, http.StatusBadRequest, "invalid "+name)
+				return nil, false
+			}
+			fields[name] = n
+		default:
+			utils.Error(w, http.StatusBadRequest, "unexpected form field: "+name)
+			return nil, false
+		}
+	}
+	data, err := json.Marshal(fields)
+	if err != nil {
+		writeHTTPError(w, err)
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(dst); err != nil {
+		utils.Error(w, http.StatusBadRequest, "invalid exam fields")
+		return nil, false
+	}
+
+	routines := r.MultipartForm.File["routine"]
+	if len(routines) > 1 || len(r.MultipartForm.File) > 1 ||
+		(len(r.MultipartForm.File) != 0 && len(routines) == 0) {
+		utils.Error(w, http.StatusBadRequest, "upload one file using the routine field")
+		return nil, false
+	}
+	if len(routines) == 0 {
+		return nil, true
+	}
+	return routines[0], true
+}
+
+func (c *ExamController) saveExamRoutine(h *multipart.FileHeader) (*string, error) {
+	if h == nil {
+		return nil, nil
+	}
+	if h.Size > c.maxRoutineBytes() {
+		return nil, newHTTPError(http.StatusRequestEntityTooLarge, "routine file is too large")
+	}
+	if h.Size == 0 {
+		return nil, newHTTPError(http.StatusBadRequest, "routine file is empty")
+	}
+
+	file, err := h.Open()
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	name, err := utils.SaveFile(file, h, c.Cfg.StoragePath, examRoutinesFolder)
+	if errors.Is(err, utils.ErrInvalidUploadFile) {
+		return nil, newHTTPError(http.StatusBadRequest, "routine must be a valid PDF, DOC, DOCX or supported image")
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	routine := path.Join(examRoutinesFolder, name)
+	return &routine, nil
+}
+
+func (c *ExamController) maxRoutineBytes() int64 {
+	mb := c.Cfg.MaxUploadMB
+	if mb <= 0 {
+		mb = 20
+	}
+	return int64(mb) << 20
+}
+
+func (c *ExamController) removeExamRoutine(routine *string) {
+	if routine == nil {
+		return
+	}
+	dir, name := path.Split(*routine)
+	if dir != examRoutinesFolder+"/" {
+		return
+	}
+	id, err := hex.DecodeString(strings.TrimSuffix(name, path.Ext(name)))
+	if err == nil && len(id) == 16 {
+		_ = utils.DeleteImage(c.Cfg.StoragePath, examRoutinesFolder, name)
+	}
+}
+
+func lockExamRoutine(ctx context.Context, tx *sql.Tx, id int64) (*string, error) {
+	var routine *string
+	err := tx.QueryRowContext(ctx, `SELECT routine FROM exams WHERE id = ? FOR UPDATE`, id).Scan(&routine)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, newHTTPError(http.StatusNotFound, "exam not found")
+	}
+	return routine, err
 }

@@ -401,7 +401,7 @@ func (c *StudentHistoryController) Update(w http.ResponseWriter, r *http.Request
 		}
 		if isForeignKeyRestrict(err) {
 			utils.Error(w, http.StatusConflict,
-				"class cannot be changed because attendance or exam records exist; promote the student instead")
+				"class, section or group cannot be changed because attendance or exam records exist")
 			return
 		}
 		utils.Error(w, http.StatusInternalServerError, "failed to update student history")

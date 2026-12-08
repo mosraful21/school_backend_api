@@ -1,11 +1,13 @@
 package utils
 
 import (
+	"archive/zip"
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"golang.org/x/crypto/bcrypt"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -13,6 +15,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 type Response struct {
@@ -91,6 +95,62 @@ func SaveImage(file multipart.File, header *multipart.FileHeader, storagePath st
 		return "", fmt.Errorf("unsupported image format")
 	}
 
+	return saveUploadedFile(file, storagePath, folder, ext)
+}
+
+var ErrInvalidUploadFile = errors.New("unsupported or invalid file")
+
+func SaveFile(file multipart.File, header *multipart.FileHeader, storagePath, folder string) (string, error) {
+	if file == nil || header == nil || header.Size <= 0 {
+		return "", ErrInvalidUploadFile
+	}
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if err := validateUploadFile(file, header.Size, ext); err != nil {
+		return "", err
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
+	return saveUploadedFile(file, storagePath, folder, ext)
+}
+
+func validateUploadFile(file multipart.File, size int64, ext string) error {
+	if ext == ".docx" {
+		doc, err := zip.NewReader(file, size)
+		if err != nil {
+			return ErrInvalidUploadFile
+		}
+		for _, entry := range doc.File {
+			if entry.Name == "word/document.xml" {
+				return nil
+			}
+		}
+		return ErrInvalidUploadFile
+	}
+
+	var head [512]byte
+	n, err := io.ReadFull(file, head[:])
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		return err
+	}
+	switch ext {
+	case ".pdf":
+		if bytes.HasPrefix(head[:n], []byte("%PDF-")) {
+			return nil
+		}
+	case ".doc":
+		if bytes.HasPrefix(head[:n], []byte{0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1}) {
+			return nil
+		}
+	case ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".ico":
+		if strings.HasPrefix(http.DetectContentType(head[:n]), "image/") {
+			return nil
+		}
+	}
+	return ErrInvalidUploadFile
+}
+
+func saveUploadedFile(file io.Reader, storagePath, folder, ext string) (string, error) {
 	randomBytes := make([]byte, 16)
 	if _, err := rand.Read(randomBytes); err != nil {
 		return "", err
@@ -104,13 +164,13 @@ func SaveImage(file multipart.File, header *multipart.FileHeader, storagePath st
 	}
 
 	path := filepath.Join(dir, filename)
-	dst, err := os.Create(path)
+	dst, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 	if err != nil {
 		return "", err
 	}
-	defer dst.Close()
-
-	if _, err := io.Copy(dst, file); err != nil {
+	_, copyErr := io.Copy(dst, file)
+	closeErr := dst.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
 		_ = os.Remove(path)
 		return "", err
 	}

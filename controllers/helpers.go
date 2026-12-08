@@ -13,6 +13,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"school-backend-api/config"
+	"school-backend-api/middleware"
 	"school-backend-api/utils"
 )
 
@@ -285,20 +286,44 @@ func execInsertStudent(ctx context.Context, ex execQuerier, prefix, query string
 	return nil, "", lastErr
 }
 
-func requireClassAccess(ctx context.Context, q rowQuerier, adminID int64, role int, classID int64) error {
-	switch role {
+func addTeacherScope(r *http.Request, qb *utils.QueryBuilder, alias, subject string, attendance bool) {
+	if middleware.Role(r) != config.AdminRoleTeacher {
+		return
+	}
+	query := `EXISTS (SELECT 1 FROM admin_class_access ac
+		WHERE ac.admin_id = ? AND ac.status = ? AND ac.class_id = ` + alias + `.class_id
+		  AND (ac.section_id IS NULL OR ac.section_id = ` + alias + `.section_id)
+		  AND (ac.group_id IS NULL OR ac.group_id = ` + alias + `.group_id)`
+	args := []any{middleware.ID(r), config.StatusActive}
+	if subject != "" {
+		query += ` AND (ac.subject_id IS NULL OR ac.subject_id = ` + subject + `)`
+	}
+	if attendance {
+		query += ` AND ac.attendance_access = ?`
+		args = append(args, config.AttendanceAccessAllowed)
+	}
+	qb.Add(query+")", args...)
+}
+
+func requireAttendanceAccess(r *http.Request, q rowQuerier, classID int64, sectionID, groupID *int64) error {
+	return requireTeacherGrant(r, q, classID, sectionID, groupID, true)
+}
+
+func requireTeacherGrant(r *http.Request, q rowQuerier, classID int64, sectionID, groupID *int64, attendance bool) error {
+	switch middleware.Role(r) {
 	case config.AdminRoleAdmin, config.AdminRoleHeadTeacher:
 		return nil
 	case config.AdminRoleTeacher:
 		var one int
-		err := q.QueryRowContext(ctx,
-			`SELECT 1 FROM admin_class_access
-			 WHERE admin_id = ? AND class_id = ? AND status = ?
-			 LIMIT 1`,
-			adminID, classID, config.StatusActive,
-		).Scan(&one)
+		err := q.QueryRowContext(r.Context(), `SELECT 1 FROM admin_class_access
+			WHERE admin_id = ? AND status = ? AND class_id = ?
+			  AND (section_id IS NULL OR section_id = ?)
+			  AND (group_id IS NULL OR group_id = ?)
+			  AND ((? AND attendance_access = ?) OR (NOT ? AND subject_id IS NULL))
+			LIMIT 1`, middleware.ID(r), config.StatusActive, classID, sectionID, groupID,
+			attendance, config.AttendanceAccessAllowed, attendance).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
-			return newHTTPError(http.StatusForbidden, "you do not have access to this class")
+			return newHTTPError(http.StatusForbidden, "you do not have access to this scope")
 		}
 		if err != nil {
 			return newHTTPError(http.StatusInternalServerError, "failed to check class access")

@@ -35,6 +35,8 @@ const (
 	AttendanceLeave    = 4
 	AttendanceUnmarked = 5
 
+	AttendanceAccessAllowed = 1
+
 	AttendanceSheetOpen   = 1
 	AttendanceSheetClosed = 2
 

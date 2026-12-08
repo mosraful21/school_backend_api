@@ -34,6 +34,8 @@ type AttendanceRecord struct {
 	RollNumber       int     `json:"roll_number"`
 	AcademicYearID   int64   `json:"academic_year_id"`
 	ClassID          int64   `json:"class_id"`
+	SectionID        *int64  `json:"section_id"`
+	GroupID          *int64  `json:"group_id"`
 	AttendanceDate   int64   `json:"attendance_date"`
 	Status           int     `json:"status"`
 	Remarks          *string `json:"remarks"`

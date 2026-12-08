@@ -58,13 +58,6 @@ func (c *AttendanceController) addDateFilters(w http.ResponseWriter, r *http.Req
 	return true
 }
 
-func addTeacherScope(r *http.Request, qb *utils.QueryBuilder, column string) {
-	if middleware.Role(r) == config.AdminRoleTeacher {
-		qb.Add(column+` IN (SELECT class_id FROM admin_class_access WHERE admin_id = ? AND status = ?)`,
-			middleware.ID(r), config.StatusActive)
-	}
-}
-
 func validAttendanceStatus(v int) bool {
 	return v >= config.AttendancePresent && v <= config.AttendanceUnmarked
 }
@@ -179,7 +172,7 @@ func (c *AttendanceController) Create(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	adminID := middleware.ID(r)
 
-	if err := requireClassAccess(ctx, c.DB, adminID, middleware.Role(r), req.ClassID); err != nil {
+	if err := requireAttendanceAccess(r, c.DB, req.ClassID, req.SectionID, req.GroupID); err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -259,27 +252,19 @@ func (c *AttendanceController) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	q := `INSERT INTO attendance_records
-			(attendance_id, student_history_id, academic_year_id, class_id,
+			(attendance_id, student_history_id, academic_year_id, class_id, section_id, group_id,
 			 status, marked_by, created_at, updated_at)
-		  SELECT ?, h.id, h.academic_year_id, h.class_id, ?, ?, ?, ?
+		  SELECT ?, h.id, h.academic_year_id, h.class_id, h.section_id, h.group_id, ?, ?, ?, ?
 		  FROM student_history h
-		  WHERE h.academic_year_id = ? AND h.class_id = ? AND h.status = ?`
+		  WHERE h.academic_year_id = ? AND h.class_id = ? AND h.status = ?
+		    AND h.section_id <=> ? AND h.group_id <=> ?
+		    AND NOT EXISTS (
+		      SELECT 1 FROM attendance_records r
+		      WHERE r.attendance_id = ? AND r.student_history_id = h.id)`
 	args := []any{
 		sheetID, config.AttendanceUnmarked, adminID, now, now,
-		yearID, req.ClassID, config.HistoryActive,
+		yearID, req.ClassID, config.HistoryActive, req.SectionID, req.GroupID, sheetID,
 	}
-	if req.SectionID != nil {
-		q += ` AND h.section_id = ?`
-		args = append(args, *req.SectionID)
-	}
-	if req.GroupID != nil {
-		q += ` AND h.group_id = ?`
-		args = append(args, *req.GroupID)
-	}
-	q += ` AND NOT EXISTS (
-			SELECT 1 FROM attendance_records r
-			WHERE r.attendance_id = ? AND r.student_history_id = h.id)`
-	args = append(args, sheetID)
 
 	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {
@@ -337,7 +322,7 @@ func (c *AttendanceController) GetAll(w http.ResponseWriter, r *http.Request) {
 		}
 		qb.Add("a.status = ?", n)
 	}
-	addTeacherScope(r, qb, "a.class_id")
+	addTeacherScope(r, qb, "a", "", true)
 
 	allowedSort := map[string]string{
 		"id":              "a.id",
@@ -403,7 +388,7 @@ func (c *AttendanceController) GetByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := requireClassAccess(r.Context(), c.DB, middleware.ID(r), middleware.Role(r), sheet.ClassID); err != nil {
+	if err := requireAttendanceAccess(r, c.DB, sheet.ClassID, sheet.SectionID, sheet.GroupID); err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -460,7 +445,7 @@ func (c *AttendanceController) UpdateStatus(w http.ResponseWriter, r *http.Reque
 		utils.Error(w, http.StatusInternalServerError, "failed to fetch attendance")
 		return
 	}
-	if err := requireClassAccess(r.Context(), c.DB, middleware.ID(r), middleware.Role(r), sheet.ClassID); err != nil {
+	if err := requireAttendanceAccess(r, c.DB, sheet.ClassID, sheet.SectionID, sheet.GroupID); err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -496,8 +481,9 @@ func (c *AttendanceController) Delete(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 
 	var classID int64
+	var sectionID, groupID *int64
 	err = tx.QueryRowContext(ctx,
-		`SELECT class_id FROM attendance WHERE id = ? FOR UPDATE`, id).Scan(&classID)
+		`SELECT class_id, section_id, group_id FROM attendance WHERE id = ? FOR UPDATE`, id).Scan(&classID, &sectionID, &groupID)
 	if errors.Is(err, sql.ErrNoRows) {
 		utils.Error(w, http.StatusNotFound, "attendance not found")
 		return
@@ -506,7 +492,7 @@ func (c *AttendanceController) Delete(w http.ResponseWriter, r *http.Request) {
 		utils.Error(w, http.StatusInternalServerError, "failed to load attendance")
 		return
 	}
-	if err := requireClassAccess(ctx, tx, middleware.ID(r), middleware.Role(r), classID); err != nil {
+	if err := requireAttendanceAccess(r, tx, classID, sectionID, groupID); err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -558,6 +544,8 @@ const recordSelect = `
 		h.roll_number,
 		r.academic_year_id,
 		r.class_id,
+		r.section_id,
+		r.group_id,
 		a.attendance_date,
 		r.status,
 		r.remarks,
@@ -577,6 +565,8 @@ func scanRecord(s rowScanner, x *models.AttendanceRecord) error {
 		&x.RollNumber,
 		&x.AcademicYearID,
 		&x.ClassID,
+		&x.SectionID,
+		&x.GroupID,
 		&x.AttendanceDate,
 		&x.Status,
 		&x.Remarks,
@@ -649,7 +639,7 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 
 	var (
 		yearID, classID    int64
-		sectionID, groupID sql.NullInt64
+		sectionID, groupID *int64
 		sheetStatus        int
 	)
 	err = tx.QueryRowContext(ctx,
@@ -664,7 +654,7 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 		utils.Error(w, http.StatusInternalServerError, "failed to load attendance")
 		return
 	}
-	if err := requireClassAccess(ctx, tx, adminID, middleware.Role(r), classID); err != nil {
+	if err := requireAttendanceAccess(r, tx, classID, sectionID, groupID); err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -694,19 +684,11 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 
 		case errors.Is(err, sql.ErrNoRows):
 
-			q := `SELECT 1 FROM student_history h
-				  WHERE h.id = ? AND h.academic_year_id = ? AND h.class_id = ? AND h.status = ?`
-			args := []any{it.historyID, yearID, classID, config.HistoryActive}
-			if sectionID.Valid {
-				q += ` AND h.section_id = ?`
-				args = append(args, sectionID.Int64)
-			}
-			if groupID.Valid {
-				q += ` AND h.group_id = ?`
-				args = append(args, groupID.Int64)
-			}
 			var one int
-			err := tx.QueryRowContext(ctx, q, args...).Scan(&one)
+			err := tx.QueryRowContext(ctx, `SELECT 1 FROM student_history h
+				WHERE h.id = ? AND h.academic_year_id = ? AND h.class_id = ? AND h.status = ?
+				  AND h.section_id <=> ? AND h.group_id <=> ? FOR SHARE`,
+				it.historyID, yearID, classID, config.HistoryActive, sectionID, groupID).Scan(&one)
 			if errors.Is(err, sql.ErrNoRows) {
 				utils.Error(w, http.StatusBadRequest,
 					fmt.Sprintf("student_history_id %d does not belong to this attendance sheet", it.historyID))
@@ -718,10 +700,10 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 			}
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO attendance_records
-					(attendance_id, student_history_id, academic_year_id, class_id,
+					(attendance_id, student_history_id, academic_year_id, class_id, section_id, group_id,
 					 status, remarks, marked_by, created_at, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, it.historyID, yearID, classID, it.status, it.remarks, adminID, now, now,
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				id, it.historyID, yearID, classID, sectionID, groupID, it.status, it.remarks, adminID, now, now,
 			); err != nil {
 				utils.Error(w, http.StatusInternalServerError, "failed to mark attendance")
 				return
@@ -790,14 +772,15 @@ func (c *AttendanceController) UpdateRecord(w http.ResponseWriter, r *http.Reque
 	defer tx.Rollback()
 
 	var attendanceID, classID int64
+	var sectionID, groupID *int64
 	var sheetStatus int
 	err = tx.QueryRowContext(ctx,
-		`SELECT r.attendance_id, r.class_id, a.status
+		`SELECT r.attendance_id, r.class_id, a.section_id, a.group_id, a.status
 		 FROM attendance_records r
 		 JOIN attendance a ON a.id = r.attendance_id
 		 WHERE r.id = ?
 		 FOR UPDATE`, id,
-	).Scan(&attendanceID, &classID, &sheetStatus)
+	).Scan(&attendanceID, &classID, &sectionID, &groupID, &sheetStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		utils.Error(w, http.StatusNotFound, "attendance record not found")
 		return
@@ -806,7 +789,7 @@ func (c *AttendanceController) UpdateRecord(w http.ResponseWriter, r *http.Reque
 		utils.Error(w, http.StatusInternalServerError, "failed to load attendance record")
 		return
 	}
-	if err := requireClassAccess(ctx, tx, adminID, middleware.Role(r), classID); err != nil {
+	if err := requireAttendanceAccess(r, tx, classID, sectionID, groupID); err != nil {
 		writeHTTPError(w, err)
 		return
 	}
@@ -926,12 +909,14 @@ func (c *AttendanceController) GetRecords(w http.ResponseWriter, r *http.Request
 		{"student_history_id", "r.student_history_id"},
 		{"student_id", "h.student_id"},
 		{"class_id", "r.class_id"},
+		{"section_id", "r.section_id"},
+		{"group_id", "r.group_id"},
 	} {
 		if !addIDFilter(w, r, qb, f.key, f.column) {
 			return
 		}
 	}
-	addTeacherScope(r, qb, "r.class_id")
+	addTeacherScope(r, qb, "a", "", true)
 
 	c.listRecords(w, r, qb)
 }

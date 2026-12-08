@@ -81,22 +81,30 @@ type SubjectUpdateRequest struct {
 }
 
 type AdminClassAccess struct {
-	ID        int64   `json:"id"`
-	AdminID   int64   `json:"admin_id"`
-	ClassID   int64   `json:"class_id"`
-	Status    int     `json:"status"`
-	CreatedAt int64   `json:"created_at"`
-	UpdatedAt int64   `json:"updated_at"`
-	AdminName *string `json:"admin_name"`
-	ClassName *string `json:"class_name"`
+	ID               int64   `json:"id"`
+	AdminID          int64   `json:"admin_id"`
+	ClassID          int64   `json:"class_id"`
+	SectionID        *int64  `json:"section_id"`
+	GroupID          *int64  `json:"group_id"`
+	SubjectID        *int64  `json:"subject_id"`
+	AttendanceAccess int     `json:"attendance_access"`
+	Status           int     `json:"status"`
+	CreatedAt        int64   `json:"created_at"`
+	UpdatedAt        int64   `json:"updated_at"`
+	AdminName        *string `json:"admin_name"`
+	ClassName        *string `json:"class_name"`
 }
 
 type AdminClassAccessCreateRequest struct {
-	AdminID int64 `json:"admin_id" validate:"required,gt=0"`
-	ClassID int64 `json:"class_id" validate:"required,gt=0"`
-	Status  *int  `json:"status" validate:"omitempty,oneof=1 2 3"`
+	AdminID          int64  `json:"admin_id" validate:"required,gt=0"`
+	ClassID          int64  `json:"class_id" validate:"required,gt=0"`
+	SectionID        *int64 `json:"section_id" validate:"omitempty,gt=0"`
+	GroupID          *int64 `json:"group_id" validate:"omitempty,gt=0"`
+	SubjectID        *int64 `json:"subject_id" validate:"omitempty,gt=0"`
+	AttendanceAccess *int   `json:"attendance_access" validate:"omitempty,oneof=1 2"`
+	Status           *int   `json:"status" validate:"omitempty,oneof=1 2 3"`
 }
 
 type AdminClassAccessUpdateRequest struct {
-	Status *int `json:"status" validate:"omitempty,oneof=1 2 3"`
+	AttendanceAccess *int `json:"attendance_access" validate:"omitempty,oneof=1 2"`
 }

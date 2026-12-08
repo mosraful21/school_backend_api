@@ -344,7 +344,7 @@ func ClassAccess(db *sql.DB) *ClassAccessController {
 	]{
 		DB:     db,
 		Table:  "admin_class_access",
-		Select: "id, admin_id, class_id, status, created_at, updated_at",
+		Select: "id, admin_id, class_id, section_id, group_id, subject_id, attendance_access, status, created_at, updated_at",
 
 		Joins: []crud.Join{
 			{Table: "admin", LocalKey: "admin_id", ForeignKey: "id", Select: "name"},
@@ -352,7 +352,7 @@ func ClassAccess(db *sql.DB) *ClassAccessController {
 		},
 
 		SortColumns:   []string{"id", "admin_id", "class_id", "status", "created_at"},
-		FilterColumns: []string{"admin_id", "class_id"},
+		FilterColumns: []string{"admin_id", "class_id", "section_id", "group_id", "subject_id", "attendance_access"},
 
 		ListKey:        "access",
 		UpdateStatus:   true,
@@ -367,7 +367,8 @@ func ClassAccess(db *sql.DB) *ClassAccessController {
 		Scan: func(s crud.Scanner) (models.AdminClassAccess, error) {
 			var x models.AdminClassAccess
 			err := s.Scan(
-				&x.ID, &x.AdminID, &x.ClassID, &x.Status, &x.CreatedAt, &x.UpdatedAt,
+				&x.ID, &x.AdminID, &x.ClassID, &x.SectionID, &x.GroupID, &x.SubjectID,
+				&x.AttendanceAccess, &x.Status, &x.CreatedAt, &x.UpdatedAt,
 				&x.AdminName, &x.ClassName,
 			)
 			return x, err
@@ -389,6 +390,13 @@ func (c *ClassAccessController) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.CRUD.Create(w, r)
+}
+
+func (c *ClassAccessController) Update(w http.ResponseWriter, r *http.Request) {
+	if !RequireAdmin(w, r) {
+		return
+	}
+	c.CRUD.Update(w, r)
 }
 
 func (c *ClassAccessController) UpdateStatus(w http.ResponseWriter, r *http.Request) {

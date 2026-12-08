@@ -57,11 +57,95 @@ type examSubjectSetup struct {
 
 func (s examSubjectSetup) full() int64 { return s.wFull + s.mFull + s.pFull }
 
+func (s examSubjectSetup) grade(w, m, p int64) (float64, string) {
+	if w < s.wPass || m < s.mPass || p < s.pPass {
+		return 0, "F"
+	}
+	return gradeFor(w+m+p, s.full())
+}
+
+func refreshSubjectGrades(ctx context.Context, tx *sql.Tx, scopeID int64, input models.ExamSubjectInput, adminID, now int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT er.id, er.written_marks, er.mcq_marks, er.practical_marks
+  FROM exam_results er JOIN exam_subjects es ON es.id = er.exam_subject_id
+  WHERE es.exam_class_id = ? AND es.subject_id = ?`, scopeID, input.SubjectID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	setup := examSubjectSetup{
+		wFull: cents(input.WrittenFullMarks), wPass: cents(input.WrittenPassMarks),
+		mFull: cents(input.McqFullMarks), mPass: cents(input.McqPassMarks),
+		pFull: cents(input.PracticalFullMarks), pPass: cents(input.PracticalPassMarks),
+	}
+	type gradeUpdate struct {
+		id     int64
+		point  float64
+		letter string
+		status int
+	}
+	var updates []gradeUpdate
+	for rows.Next() {
+		var id int64
+		var written, mcq, practical float64
+		if err := rows.Scan(&id, &written, &mcq, &practical); err != nil {
+			return err
+		}
+		w, m, p := cents(written), cents(mcq), cents(practical)
+		if w > setup.wFull || m > setup.mFull || p > setup.pFull {
+			return newHTTPError(http.StatusConflict, fmt.Sprintf("full marks for subject %d cannot be lower than existing marks", input.SubjectID))
+		}
+		point, letter := setup.grade(w, m, p)
+		updates = append(updates, gradeUpdate{id, point, letter, resultPassStatus(point)})
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, grade := range updates {
+		if _, err := tx.ExecContext(ctx, `UPDATE exam_results
+   SET grade_point = ?, letter_grade = ?, pass_status = ?, updated_by = ?, updated_at = ?
+   WHERE id = ? AND NOT (grade_point <=> ? AND letter_grade <=> ? AND pass_status = ?)`,
+			grade.point, grade.letter, grade.status, adminID, now, grade.id, grade.point, grade.letter, grade.status); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func resultPassStatus(point float64) int {
+	if point > 0 {
+		return config.ResultPassed
+	}
+	return config.ResultFailed
+}
+
+func gradeForGPA(gpa float64) string {
+	switch {
+	case gpa >= 5:
+		return "A+"
+	case gpa >= 4:
+		return "A"
+	case gpa >= 3.5:
+		return "A-"
+	case gpa >= 3:
+		return "B"
+	case gpa >= 2:
+		return "C"
+	case gpa >= 1:
+		return "D"
+	default:
+		return "F"
+	}
+}
+
 type rowsQuerier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
-func (c *ExamController) loadSetup(r *http.Request, q rowsQuerier, examID int64) (map[int64]examSubjectSetup, []int64, error) {
+func (c *ExamController) loadSetup(r *http.Request, q rowsQuerier, scopeID int64) (map[int64]examSubjectSetup, []int64, error) {
+	qb := utils.NewQueryBuilder()
+	qb.Add("es.exam_class_id = ?", scopeID)
+	addTeacherScope(r, qb, "ec", "es.subject_id", false)
 	rows, err := q.QueryContext(r.Context(),
 		`SELECT es.id, es.subject_id, sub.name, sub.group_id, es.status,
 				es.written_full_marks, es.written_pass_marks,
@@ -69,8 +153,8 @@ func (c *ExamController) loadSetup(r *http.Request, q rowsQuerier, examID int64)
 				es.practical_full_marks, es.practical_pass_marks
 		 FROM exam_subjects es
 		 JOIN subjects sub ON sub.id = es.subject_id
-		 WHERE es.exam_id = ?
-		 ORDER BY es.id ASC`, examID)
+		 JOIN exam_classes ec ON ec.id = es.exam_class_id`+qb.Where()+`
+		 ORDER BY es.id ASC`, qb.Args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -130,23 +214,11 @@ func (c *ExamController) SaveResults(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		seen[k] = true
-		if cents(in.WrittenMarks) < 0 || cents(in.McqMarks) < 0 || cents(in.PracticalMarks) < 0 {
-			utils.Error(w, http.StatusBadRequest, "marks cannot be negative")
+		if in.WrittenMarks < 0 || in.McqMarks < 0 || in.PracticalMarks < 0 ||
+			in.WrittenMarks > 999999.99 || in.McqMarks > 999999.99 || in.PracticalMarks > 999999.99 {
+			utils.Error(w, http.StatusBadRequest, "marks must be between 0 and 999999.99")
 			return
 		}
-	}
-
-	exam, ok := c.loadExamForAccess(w, r, id)
-	if !ok {
-		return
-	}
-	if exam.Status != config.StatusActive {
-		utils.Error(w, http.StatusConflict, "exam is not active")
-		return
-	}
-	if exam.ResultStatus == config.ResultPublished {
-		utils.Error(w, http.StatusConflict, "results are published; unpublish before changing marks")
-		return
 	}
 
 	ctx := r.Context()
@@ -160,15 +232,31 @@ func (c *ExamController) SaveResults(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback()
 
-	setup, _, err := c.loadSetup(r, tx, id)
+	if _, status, ok := lockUnpublishedExam(w, r, tx, id); !ok {
+		return
+	} else if status != config.StatusActive {
+		utils.Error(w, http.StatusConflict, "exam is not active")
+		return
+	}
+	scope, ok := c.examClassForRequest(w, r, tx, id)
+	if !ok {
+		return
+	}
+	if scope.Status != config.StatusActive {
+		utils.Error(w, http.StatusConflict, "exam class is not active")
+		return
+	}
+
+	setup, _, err := c.loadSetup(r, tx, scope.ID)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to load exam subjects")
 		return
 	}
 
 	type historyInfo struct {
-		yearID, classID int64
-		groupID         sql.NullInt64
+		yearID, classID    int64
+		sectionID, groupID *int64
+		status             int
 	}
 	histories := map[int64]historyInfo{}
 
@@ -188,8 +276,8 @@ func (c *ExamController) SaveResults(w http.ResponseWriter, r *http.Request) {
 		hi, cached := histories[in.StudentHistoryID]
 		if !cached {
 			err := tx.QueryRowContext(ctx,
-				`SELECT academic_year_id, class_id, group_id FROM student_history WHERE id = ?`,
-				in.StudentHistoryID).Scan(&hi.yearID, &hi.classID, &hi.groupID)
+				`SELECT academic_year_id, class_id, section_id, group_id, status FROM student_history WHERE id = ? FOR SHARE`,
+				in.StudentHistoryID).Scan(&hi.yearID, &hi.classID, &hi.sectionID, &hi.groupID, &hi.status)
 			if errors.Is(err, sql.ErrNoRows) {
 				utils.Error(w, http.StatusBadRequest,
 					fmt.Sprintf("student_history_id %d does not exist", in.StudentHistoryID))
@@ -201,12 +289,14 @@ func (c *ExamController) SaveResults(w http.ResponseWriter, r *http.Request) {
 			}
 			histories[in.StudentHistoryID] = hi
 		}
-		if hi.yearID != exam.AcademicYearID || hi.classID != exam.ClassID {
+		if hi.yearID != scope.AcademicYearID || hi.classID != scope.ClassID ||
+			keyOf(scope.SectionID) != keyOf(hi.sectionID) || keyOf(scope.GroupID) != keyOf(hi.groupID) ||
+			(hi.status != config.HistoryActive && hi.status != config.HistoryCompleted) {
 			utils.Error(w, http.StatusBadRequest,
-				fmt.Sprintf("student_history_id %d is not in this exam's class and year", in.StudentHistoryID))
+				fmt.Sprintf("student_history_id %d is not eligible for this exam class", in.StudentHistoryID))
 			return
 		}
-		if sub.groupID.Valid && (!hi.groupID.Valid || hi.groupID.Int64 != sub.groupID.Int64) {
+		if sub.groupID.Valid && (hi.groupID == nil || *hi.groupID != sub.groupID.Int64) {
 			utils.Error(w, http.StatusBadRequest,
 				fmt.Sprintf("subject %q is not taken by student_history_id %d (different group)",
 					sub.name, in.StudentHistoryID))
@@ -214,40 +304,43 @@ func (c *ExamController) SaveResults(w http.ResponseWriter, r *http.Request) {
 		}
 
 		wm, mm, pm := cents(in.WrittenMarks), cents(in.McqMarks), cents(in.PracticalMarks)
-		if wm > sub.wFull || mm > sub.mFull || pm > sub.pFull {
+		if wm > sub.wFull || mm > sub.mFull || pm > sub.pFull || wm+mm+pm > 99999999 {
 			utils.Error(w, http.StatusBadRequest,
 				fmt.Sprintf("marks for %q (student_history_id %d) exceed the full marks",
 					sub.name, in.StudentHistoryID))
 			return
 		}
 
-		gp, _ := gradeFor(wm+mm+pm, sub.full())
-		if (sub.wFull > 0 && wm < sub.wPass) ||
-			(sub.mFull > 0 && mm < sub.mPass) ||
-			(sub.pFull > 0 && pm < sub.pPass) {
-			gp = 0
-		}
+		gp, letter := sub.grade(wm, mm, pm)
+		passStatus := resultPassStatus(gp)
 
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO exam_results
-				(exam_subject_id, student_history_id, academic_year_id, class_id,
-				 written_marks, mcq_marks, practical_marks, grade_point,
+				(exam_subject_id, exam_class_id, student_history_id, academic_year_id, class_id, section_id, group_id,
+				 written_marks, mcq_marks, practical_marks, grade_point, letter_grade, pass_status,
 				 entered_by, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON DUPLICATE KEY UPDATE
 				written_marks = VALUES(written_marks),
 				mcq_marks = VALUES(mcq_marks),
 				practical_marks = VALUES(practical_marks),
 				grade_point = VALUES(grade_point),
+				letter_grade = VALUES(letter_grade),
+				pass_status = VALUES(pass_status),
 				updated_by = VALUES(entered_by),
 				updated_at = VALUES(updated_at)`,
-			in.ExamSubjectID, in.StudentHistoryID, exam.AcademicYearID, exam.ClassID,
-			fromCents(wm), fromCents(mm), fromCents(pm), gp,
+			in.ExamSubjectID, scope.ID, in.StudentHistoryID, scope.AcademicYearID, scope.ClassID, scope.SectionID, scope.GroupID,
+			fromCents(wm), fromCents(mm), fromCents(pm), gp, letter, passStatus,
 			adminID, now, now,
 		); err != nil {
 			utils.Error(w, http.StatusInternalServerError, "failed to save results")
 			return
 		}
+	}
+
+	if err := invalidateFinalResults(ctx, tx, scope.ID); err != nil {
+		writeHTTPError(w, err)
+		return
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -264,13 +357,15 @@ func (c *ExamController) GetResults(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, ok := c.loadExamForAccess(w, r, id); !ok {
+	scope, ok := c.examClassForRequest(w, r, c.DB, id)
+	if !ok {
 		return
 	}
 
 	params := utils.GetQueryParams(r, c.Cfg.PaginationLimit)
 	qb := utils.NewQueryBuilder()
-	qb.Add("es.exam_id = ?", id)
+	qb.Add("es.exam_class_id = ?", scope.ID)
+	addTeacherScope(r, qb, "ec", "es.subject_id", false)
 	if !addIDFilter(w, r, qb, "exam_subject_id", "er.exam_subject_id") ||
 		!addIDFilter(w, r, qb, "student_history_id", "er.student_history_id") {
 		return
@@ -304,10 +399,10 @@ func (c *ExamController) GetResults(w http.ResponseWriter, r *http.Request) {
 	args := append(append([]any{}, qb.Args...), params.Limit, params.Offset)
 
 	rows, err := c.DB.QueryContext(r.Context(),
-		`SELECT er.id, er.exam_subject_id, es.subject_id, sub.name,
+		`SELECT er.id, es.exam_class_id, er.exam_subject_id, es.subject_id, sub.name,
 				er.student_history_id, h.roll_number, s.name,
 				er.written_marks, er.mcq_marks, er.practical_marks,
-				er.total_obtained_marks, er.grade_point,
+				er.total_obtained_marks, er.grade_point, er.letter_grade, er.pass_status,
 				er.entered_by, er.updated_by, er.created_at, er.updated_at `+
 			from+where+orderBy+`, er.id ASC LIMIT ? OFFSET ?`, args...)
 	if err != nil {
@@ -320,10 +415,10 @@ func (c *ExamController) GetResults(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var x models.ExamResult
 		if err := rows.Scan(
-			&x.ID, &x.ExamSubjectID, &x.SubjectID, &x.SubjectName,
+			&x.ID, &x.ExamClassID, &x.ExamSubjectID, &x.SubjectID, &x.SubjectName,
 			&x.StudentHistoryID, &x.RollNumber, &x.StudentName,
 			&x.WrittenMarks, &x.McqMarks, &x.PracticalMarks,
-			&x.TotalMarks, &x.GradePoint,
+			&x.TotalMarks, &x.GradePoint, &x.LetterGrade, &x.PassStatus,
 			&x.EnteredBy, &x.UpdatedBy, &x.CreatedAt, &x.UpdatedAt,
 		); err != nil {
 			utils.Error(w, http.StatusInternalServerError, "failed to read results")
@@ -362,27 +457,19 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 	}
 	defer tx.Rollback()
 
-	var (
-		yearID, classID int64
-		resultStatus    int
-	)
-	err = tx.QueryRowContext(ctx,
-		`SELECT academic_year_id, class_id, result_status FROM exams WHERE id = ? FOR UPDATE`, id,
-	).Scan(&yearID, &classID, &resultStatus)
-	if errors.Is(err, sql.ErrNoRows) {
-		utils.Error(w, http.StatusNotFound, "exam not found")
+	if _, _, ok := lockUnpublishedExam(w, r, tx, id); !ok {
 		return
 	}
-	if err != nil {
-		utils.Error(w, http.StatusInternalServerError, "failed to load exam")
+	scope, ok := c.examClassForRequest(w, r, tx, id)
+	if !ok {
 		return
 	}
-	if resultStatus == config.ResultPublished {
-		utils.Error(w, http.StatusConflict, "results are published; unpublish before regenerating")
+	if scope.Status != config.StatusActive {
+		utils.Error(w, http.StatusConflict, "exam class is not active")
 		return
 	}
 
-	setup, order, err := c.loadSetup(r, tx, id)
+	setup, order, err := c.loadSetup(r, tx, scope.ID)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to load exam subjects")
 		return
@@ -408,7 +495,7 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 				er.written_marks, er.mcq_marks, er.practical_marks
 		 FROM exam_results er
 		 JOIN exam_subjects es ON es.id = er.exam_subject_id
-		 WHERE es.exam_id = ?`, id)
+		 WHERE es.exam_class_id = ?`, scope.ID)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to load marks")
 		return
@@ -437,31 +524,26 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 		historyID int64
 		roll      int
 		name      string
-		className string
-		section   sql.NullString
-		group     sql.NullString
 		groupID   sql.NullInt64
 	}
 	var students []studentRow
 
 	srows, err := tx.QueryContext(ctx,
-		"SELECT h.id, h.roll_number, s.name, c.name, sec.name, g.name, h.group_id "+
+		"SELECT h.id, h.roll_number, s.name, h.group_id "+
 			"FROM student_history h "+
 			"JOIN students s ON s.id = h.student_id "+
-			"JOIN classes c ON c.id = h.class_id "+
-			"LEFT JOIN sections sec ON sec.id = h.section_id "+
-			"LEFT JOIN `groups` g ON g.id = h.group_id "+
 			"WHERE h.academic_year_id = ? AND h.class_id = ? AND h.status IN (?, ?) "+
-			"ORDER BY h.roll_number ASC",
-		yearID, classID, config.HistoryActive, config.HistoryCompleted)
+			"AND h.section_id <=> ? AND h.group_id <=> ? "+
+			"ORDER BY h.roll_number ASC FOR SHARE",
+		scope.AcademicYearID, scope.ClassID, config.HistoryActive, config.HistoryCompleted,
+		scope.SectionID, scope.GroupID)
 	if err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to load students")
 		return
 	}
 	for srows.Next() {
 		var s studentRow
-		if err := srows.Scan(&s.historyID, &s.roll, &s.name, &s.className,
-			&s.section, &s.group, &s.groupID); err != nil {
+		if err := srows.Scan(&s.historyID, &s.roll, &s.name, &s.groupID); err != nil {
 			srows.Close()
 			utils.Error(w, http.StatusInternalServerError, "failed to read students")
 			return
@@ -476,7 +558,7 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 	srows.Close()
 
 	now := time.Now().Unix()
-	generated := 0
+	generated := make([]int64, 0, len(students))
 	skipped := make([]skippedStudent, 0)
 
 	for _, st := range students {
@@ -524,12 +606,7 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 			mk := entered[sid]
 			total := mk.w + mk.m + mk.p
 
-			gp, letter := gradeFor(total, sub.full())
-			if (sub.wFull > 0 && mk.w < sub.wPass) ||
-				(sub.mFull > 0 && mk.m < sub.mPass) ||
-				(sub.pFull > 0 && mk.p < sub.pPass) {
-				gp, letter = 0, "F"
-			}
+			gp, letter := sub.grade(mk.w, mk.m, mk.p)
 			if gp == 0 {
 				allPassed = false
 			}
@@ -553,9 +630,11 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 		}
 
 		gpa := 0.0
+		grade := "F"
 		passStatus := config.ResultFailed
 		if allPassed {
 			gpa = round2(gpSum / float64(len(applicable)))
+			grade = gradeForGPA(gpa)
 			passStatus = config.ResultPassed
 		}
 
@@ -569,32 +648,44 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO exam_final_results
-				(exam_id, academic_year_id, class_id, student_history_id,
-				 roll_number, student_name, class_name, section_name, group_name,
+				(exam_id, exam_class_id, academic_year_id, class_id, student_history_id, section_id, group_id,
+				 roll_number, student_name,
 				 subject_results, total_full_marks, total_obtained_marks,
-				 gpa, pass_status, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+				 gpa, grade, pass_status, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON DUPLICATE KEY UPDATE
 				roll_number = VALUES(roll_number),
 				student_name = VALUES(student_name),
-				class_name = VALUES(class_name),
-				section_name = VALUES(section_name),
-				group_name = VALUES(group_name),
 				subject_results = VALUES(subject_results),
 				total_full_marks = VALUES(total_full_marks),
 				total_obtained_marks = VALUES(total_obtained_marks),
 				gpa = VALUES(gpa),
+				grade = VALUES(grade),
 				pass_status = VALUES(pass_status),
 				updated_at = VALUES(updated_at)`,
-			id, yearID, classID, st.historyID,
-			st.roll, st.name, st.className, st.section, st.group,
+			id, scope.ID, scope.AcademicYearID, scope.ClassID, st.historyID, scope.SectionID, scope.GroupID,
+			st.roll, st.name,
 			string(payload), fromCents(totalFull), fromCents(totalObtained),
-			gpa, passStatus, now, now,
+			gpa, grade, passStatus, now, now,
 		); err != nil {
 			utils.Error(w, http.StatusInternalServerError, "failed to save final results")
 			return
 		}
-		generated++
+		generated = append(generated, st.historyID)
+	}
+
+	// Keep existing row IDs for students whose results are still complete.
+	generatedJSON, err := json.Marshal(generated)
+	if err != nil {
+		writeHTTPError(w, err)
+		return
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE fr FROM exam_final_results fr
+  LEFT JOIN JSON_TABLE(?, '$[*]' COLUMNS (history_id BIGINT UNSIGNED PATH '$')) AS retained
+   ON retained.history_id = fr.student_history_id
+  WHERE fr.exam_class_id = ? AND retained.history_id IS NULL`, string(generatedJSON), scope.ID); err != nil {
+		writeHTTPError(w, err)
+		return
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -603,34 +694,40 @@ func (c *ExamController) GenerateFinalResults(w http.ResponseWriter, r *http.Req
 	}
 
 	utils.Success(w, http.StatusOK, "final results generated", map[string]any{
-		"generated": generated,
+		"generated": len(generated),
 		"skipped":   skipped,
 	})
 }
 
 const finalFrom = `
 	FROM exam_final_results fr
-	JOIN exams e ON e.id = fr.exam_id
-	JOIN student_history h ON h.id = fr.student_history_id
+	JOIN exam_classes ec ON ec.id = fr.exam_class_id
+ JOIN exams e ON e.id = ec.exam_id
+ JOIN student_history h ON h.id = fr.student_history_id
+ JOIN classes cl ON cl.id = fr.class_id
+ LEFT JOIN sections sec ON sec.id = h.section_id
+ LEFT JOIN ` + "`groups`" + ` g ON g.id = h.group_id
 `
 
 const finalSelect = `
 	SELECT
 		fr.id,
-		fr.exam_id,
+		ec.exam_id,
+ fr.exam_class_id,
 		e.title,
 		fr.academic_year_id,
 		fr.class_id,
 		fr.student_history_id,
 		fr.roll_number,
 		fr.student_name,
-		fr.class_name,
-		fr.section_name,
-		fr.group_name,
+		cl.name,
+ sec.name,
+ g.name,
 		fr.subject_results,
 		fr.total_full_marks,
 		fr.total_obtained_marks,
 		fr.gpa,
+ fr.grade,
 		fr.pass_status,
 		fr.created_at,
 		fr.updated_at
@@ -641,6 +738,7 @@ func scanFinal(s rowScanner, x *models.ExamFinalResult) error {
 	if err := s.Scan(
 		&x.ID,
 		&x.ExamID,
+		&x.ExamClassID,
 		&x.ExamTitle,
 		&x.AcademicYearID,
 		&x.ClassID,
@@ -654,6 +752,7 @@ func scanFinal(s rowScanner, x *models.ExamFinalResult) error {
 		&x.TotalFullMarks,
 		&x.TotalObtainedMarks,
 		&x.GPA,
+		&x.Grade,
 		&x.PassStatus,
 		&x.CreatedAt,
 		&x.UpdatedAt,
@@ -674,7 +773,7 @@ func (c *ExamController) listFinal(w http.ResponseWriter, r *http.Request, qb *u
 		"id":          "fr.id",
 		"roll_number": "fr.roll_number",
 		"gpa":         "fr.gpa",
-		"exam_id":     "fr.exam_id",
+		"exam_id":     "ec.exam_id",
 	}
 
 	where := qb.Where()
@@ -722,12 +821,18 @@ func (c *ExamController) GetFinalResults(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	if _, ok := c.loadExamForAccess(w, r, id); !ok {
+	scope, ok := c.examClassForRequest(w, r, c.DB, id)
+	if !ok {
+		return
+	}
+
+	if err := requireTeacherGrant(r, c.DB, scope.ClassID, scope.SectionID, scope.GroupID, false); err != nil {
+		writeHTTPError(w, err)
 		return
 	}
 
 	qb := utils.NewQueryBuilder()
-	qb.Add("fr.exam_id = ?", id)
+	qb.Add("fr.exam_class_id = ?", scope.ID)
 	if !addIDFilter(w, r, qb, "student_history_id", "fr.student_history_id") {
 		return
 	}
@@ -738,7 +843,8 @@ func (c *ExamController) GetMyResults(w http.ResponseWriter, r *http.Request) {
 	qb := utils.NewQueryBuilder()
 	qb.Add("h.student_id = ?", middleware.ID(r))
 	qb.Add("e.result_status = ?", config.ResultPublished)
-	if !addIDFilter(w, r, qb, "exam_id", "fr.exam_id") {
+	qb.Add("ec.status = ?", config.StatusActive)
+	if !addIDFilter(w, r, qb, "exam_id", "ec.exam_id") {
 		return
 	}
 	c.listFinal(w, r, qb)
