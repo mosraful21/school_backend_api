@@ -106,5 +106,6 @@ type AdminClassAccessCreateRequest struct {
 }
 
 type AdminClassAccessUpdateRequest struct {
-	AttendanceAccess *int `json:"attendance_access" validate:"omitempty,oneof=1 2"`
+	AdminID          int64 `json:"admin_id" validate:"required,gt=0"`
+	AttendanceAccess *int  `json:"attendance_access" validate:"omitempty,oneof=1 2"`
 }

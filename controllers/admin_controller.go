@@ -175,7 +175,7 @@ func (c *AdminController) Logout(w http.ResponseWriter, r *http.Request) {
 		_, dbErr := c.DB.ExecContext(
 			r.Context(),
 			`UPDATE auth_sessions
-			 SET revoked_at = ?~
+			 SET revoked_at = ?
 			 WHERE token_hash = ?
 			   AND revoked_at IS NULL`,
 			time.Now().Unix(),

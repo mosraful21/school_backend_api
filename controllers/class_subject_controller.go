@@ -361,6 +361,7 @@ func ClassAccess(db *sql.DB) *ClassAccessController {
 		CreateMessage:       "Class access granted successfully",
 		ListMessage:         "Class access fetched successfully",
 		GetMessage:          "Class access fetched successfully",
+		UpdateMessage:       "Class access updated successfully",
 		UpdateStatusMessage: "Class access status updated successfully",
 		DeleteMessage:       "Class access removed successfully",
 
