@@ -25,10 +25,10 @@ func Class(db *sql.DB) *ClassController {
 	]{
 		DB:     db,
 		Table:  "classes",
-		Select: "id, name, status, created_at, updated_at",
+		Select: "id, name, capacity, status, created_at, updated_at",
 
 		SearchColumns: []string{"name"},
-		SortColumns:   []string{"id", "name", "status", "created_at"},
+		SortColumns:   []string{"id", "name", "capacity", "status", "created_at"},
 
 		ListKey:        "classes",
 		UpdateStatus:   true,
@@ -43,7 +43,7 @@ func Class(db *sql.DB) *ClassController {
 
 		Scan: func(s crud.Scanner) (models.Class, error) {
 			var c models.Class
-			err := s.Scan(&c.ID, &c.Name, &c.Status, &c.CreatedAt, &c.UpdatedAt)
+			err := s.Scan(&c.ID, &c.Name, &c.Capacity, &c.Status, &c.CreatedAt, &c.UpdatedAt)
 			return c, err
 		},
 	})
@@ -100,14 +100,14 @@ func Section(db *sql.DB) *SectionController {
 	]{
 		DB:     db,
 		Table:  "sections",
-		Select: "id, class_id, name, status, created_at, updated_at",
+		Select: "id, class_id, name, capacity, status, created_at, updated_at",
 
 		Joins: []crud.Join{
 			{Table: "classes", LocalKey: "class_id", ForeignKey: "id", Select: "name"},
 		},
 
 		SearchColumns: []string{"name"},
-		SortColumns:   []string{"id", "name", "class_id", "status", "created_at"},
+		SortColumns:   []string{"id", "name", "capacity", "class_id", "status", "created_at"},
 		FilterColumns: []string{"class_id"},
 
 		ListKey:        "sections",
@@ -123,7 +123,7 @@ func Section(db *sql.DB) *SectionController {
 
 		Scan: func(s crud.Scanner) (models.Section, error) {
 			var x models.Section
-			err := s.Scan(&x.ID, &x.ClassID, &x.Name, &x.Status, &x.CreatedAt, &x.UpdatedAt, &x.ClassName)
+			err := s.Scan(&x.ID, &x.ClassID, &x.Name, &x.Capacity, &x.Status, &x.CreatedAt, &x.UpdatedAt, &x.ClassName)
 			return x, err
 		},
 	})

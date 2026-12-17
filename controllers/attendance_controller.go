@@ -59,21 +59,7 @@ func (c *AttendanceController) addDateFilters(w http.ResponseWriter, r *http.Req
 }
 
 func validAttendanceStatus(v int) bool {
-	return v >= config.AttendancePresent && v <= config.AttendanceUnmarked
-}
-
-func cleanRemarks(v *string) (*string, error) {
-	if v == nil {
-		return nil, nil
-	}
-	t := strings.TrimSpace(*v)
-	if t == "" {
-		return nil, nil
-	}
-	if len([]rune(t)) > 255 {
-		return nil, errors.New("remarks must not exceed 255 characters")
-	}
-	return &t, nil
+	return v >= config.AttendancePresent && v <= config.AttendanceLeave
 }
 
 func keyOf(v *int64) int64 {
@@ -110,8 +96,7 @@ const attendanceSelect = `
 		(SELECT COUNT(*) FROM attendance_records r WHERE r.attendance_id = a.id AND r.status = 1),
 		(SELECT COUNT(*) FROM attendance_records r WHERE r.attendance_id = a.id AND r.status = 2),
 		(SELECT COUNT(*) FROM attendance_records r WHERE r.attendance_id = a.id AND r.status = 3),
-		(SELECT COUNT(*) FROM attendance_records r WHERE r.attendance_id = a.id AND r.status = 4),
-		(SELECT COUNT(*) FROM attendance_records r WHERE r.attendance_id = a.id AND r.status = 5)
+		(SELECT COUNT(*) FROM attendance_records r WHERE r.attendance_id = a.id AND r.status = 4)
 ` + attendanceFrom
 
 func scanAttendance(s rowScanner, a *models.Attendance) error {
@@ -135,7 +120,6 @@ func scanAttendance(s rowScanner, a *models.Attendance) error {
 		&a.Absent,
 		&a.Late,
 		&a.Leave,
-		&a.Unmarked,
 	)
 }
 
@@ -253,8 +237,8 @@ func (c *AttendanceController) Create(w http.ResponseWriter, r *http.Request) {
 
 	q := `INSERT INTO attendance_records
 			(attendance_id, student_history_id, academic_year_id, class_id, section_id, group_id,
-			 status, marked_by, created_at, updated_at)
-		  SELECT ?, h.id, h.academic_year_id, h.class_id, h.section_id, h.group_id, ?, ?, ?, ?
+			 created_at, updated_at)
+		  SELECT ?, h.id, h.academic_year_id, h.class_id, h.section_id, h.group_id, ?, ?
 		  FROM student_history h
 		  WHERE h.academic_year_id = ? AND h.class_id = ? AND h.status = ?
 		    AND h.section_id <=> ? AND h.group_id <=> ?
@@ -262,7 +246,7 @@ func (c *AttendanceController) Create(w http.ResponseWriter, r *http.Request) {
 		      SELECT 1 FROM attendance_records r
 		      WHERE r.attendance_id = ? AND r.student_history_id = h.id)`
 	args := []any{
-		sheetID, config.AttendanceUnmarked, adminID, now, now,
+		sheetID, now, now,
 		yearID, req.ClassID, config.HistoryActive, req.SectionID, req.GroupID, sheetID,
 	}
 
@@ -499,8 +483,9 @@ func (c *AttendanceController) Delete(w http.ResponseWriter, r *http.Request) {
 
 	var marked int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM attendance_records WHERE attendance_id = ? AND status <> ?`,
-		id, config.AttendanceUnmarked,
+		`SELECT COUNT(*) FROM attendance_records r JOIN attendance a ON a.id = r.attendance_id
+		 WHERE a.id = ? AND (a.updated_by IS NOT NULL OR a.status <> ? OR r.status <> ?)`,
+		id, config.AttendanceSheetOpen, config.AttendancePresent,
 	).Scan(&marked); err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to check attendance records")
 		return
@@ -548,8 +533,6 @@ const recordSelect = `
 		r.group_id,
 		a.attendance_date,
 		r.status,
-		r.remarks,
-		r.marked_by,
 		r.created_at,
 		r.updated_at
 ` + recordFrom
@@ -569,8 +552,6 @@ func scanRecord(s rowScanner, x *models.AttendanceRecord) error {
 		&x.GroupID,
 		&x.AttendanceDate,
 		&x.Status,
-		&x.Remarks,
-		&x.MarkedBy,
 		&x.CreatedAt,
 		&x.UpdatedAt,
 	)
@@ -595,12 +576,6 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	type item struct {
-		historyID int64
-		status    int
-		remarks   *string
-	}
-	items := make([]item, 0, len(req.Records))
 	seen := make(map[int64]bool, len(req.Records))
 	for _, rec := range req.Records {
 		if rec.StudentHistoryID <= 0 {
@@ -608,7 +583,7 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		if !validAttendanceStatus(rec.Status) {
-			utils.Error(w, http.StatusBadRequest, "status must be between 1 and 5")
+			utils.Error(w, http.StatusBadRequest, "status must be between 1 and 4")
 			return
 		}
 		if seen[rec.StudentHistoryID] {
@@ -617,13 +592,6 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		seen[rec.StudentHistoryID] = true
-
-		remarks, err := cleanRemarks(rec.Remarks)
-		if err != nil {
-			utils.Error(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		items = append(items, item{historyID: rec.StudentHistoryID, status: rec.Status, remarks: remarks})
 	}
 
 	ctx := r.Context()
@@ -663,20 +631,20 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	for _, it := range items {
+	for _, it := range req.Records {
 		var recordID int64
 		err := tx.QueryRowContext(ctx,
 			`SELECT id FROM attendance_records WHERE attendance_id = ? AND student_history_id = ?`,
-			id, it.historyID,
+			id, it.StudentHistoryID,
 		).Scan(&recordID)
 
 		switch {
 		case err == nil:
 			if _, err := tx.ExecContext(ctx,
 				`UPDATE attendance_records
-				 SET status = ?, remarks = ?, marked_by = ?, updated_at = ?
+				 SET status = ?, updated_at = ?
 				 WHERE id = ?`,
-				it.status, it.remarks, adminID, now, recordID,
+				it.Status, now, recordID,
 			); err != nil {
 				utils.Error(w, http.StatusInternalServerError, "failed to mark attendance")
 				return
@@ -688,10 +656,10 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 			err := tx.QueryRowContext(ctx, `SELECT 1 FROM student_history h
 				WHERE h.id = ? AND h.academic_year_id = ? AND h.class_id = ? AND h.status = ?
 				  AND h.section_id <=> ? AND h.group_id <=> ? FOR SHARE`,
-				it.historyID, yearID, classID, config.HistoryActive, sectionID, groupID).Scan(&one)
+				it.StudentHistoryID, yearID, classID, config.HistoryActive, sectionID, groupID).Scan(&one)
 			if errors.Is(err, sql.ErrNoRows) {
 				utils.Error(w, http.StatusBadRequest,
-					fmt.Sprintf("student_history_id %d does not belong to this attendance sheet", it.historyID))
+					fmt.Sprintf("student_history_id %d does not belong to this attendance sheet", it.StudentHistoryID))
 				return
 			}
 			if err != nil {
@@ -701,9 +669,9 @@ func (c *AttendanceController) MarkRecords(w http.ResponseWriter, r *http.Reques
 			if _, err := tx.ExecContext(ctx,
 				`INSERT INTO attendance_records
 					(attendance_id, student_history_id, academic_year_id, class_id, section_id, group_id,
-					 status, remarks, marked_by, created_at, updated_at)
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				id, it.historyID, yearID, classID, sectionID, groupID, it.status, it.remarks, adminID, now, now,
+					 status, created_at, updated_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				id, it.StudentHistoryID, yearID, classID, sectionID, groupID, it.Status, now, now,
 			); err != nil {
 				utils.Error(w, http.StatusInternalServerError, "failed to mark attendance")
 				return
@@ -746,20 +714,14 @@ func (c *AttendanceController) UpdateRecord(w http.ResponseWriter, r *http.Reque
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.Status == nil && req.Remarks == nil {
-		utils.Error(w, http.StatusBadRequest, "nothing to update")
+	if req.Status == nil {
+		utils.Error(w, http.StatusBadRequest, "status is required")
 		return
 	}
-	if req.Status != nil && !validAttendanceStatus(*req.Status) {
-		utils.Error(w, http.StatusBadRequest, "status must be between 1 and 5")
+	if !validAttendanceStatus(*req.Status) {
+		utils.Error(w, http.StatusBadRequest, "status must be between 1 and 4")
 		return
 	}
-	remarks, err := cleanRemarks(req.Remarks)
-	if err != nil {
-		utils.Error(w, http.StatusBadRequest, err.Error())
-		return
-	}
-
 	ctx := r.Context()
 	adminID := middleware.ID(r)
 	now := time.Now().Unix()
@@ -798,20 +760,9 @@ func (c *AttendanceController) UpdateRecord(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	sets := []string{"marked_by = ?", "updated_at = ?"}
-	args := []any{adminID, now}
-	if req.Status != nil {
-		sets = append(sets, "status = ?")
-		args = append(args, *req.Status)
-	}
-	if req.Remarks != nil {
-		sets = append(sets, "remarks = ?")
-		args = append(args, remarks)
-	}
-	args = append(args, id)
-
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE attendance_records SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...,
+		`UPDATE attendance_records SET status = ?, updated_at = ? WHERE id = ?`,
+		*req.Status, now, id,
 	); err != nil {
 		utils.Error(w, http.StatusInternalServerError, "failed to update attendance record")
 		return

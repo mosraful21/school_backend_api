@@ -59,6 +59,7 @@ CREATE TABLE
   IF NOT EXISTS `classes` (
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     name VARCHAR(100) NOT NULL UNIQUE,
+    capacity SMALLINT UNSIGNED NOT NULL,
     status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3)),
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
@@ -69,6 +70,7 @@ CREATE TABLE
     id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
     class_id BIGINT UNSIGNED NOT NULL,
     name VARCHAR(50) NOT NULL,
+    capacity SMALLINT UNSIGNED NOT NULL,
     status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3)),
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
@@ -137,7 +139,7 @@ CREATE TABLE
       group_id,
       status
     ),
-    CONSTRAINT fk_history_student FOREIGN KEY (student_id) REFERENCES `students` (id) ON DELETE RESTRICT,
+    CONSTRAINT fk_history_student FOREIGN KEY (student_id) REFERENCES `students` (id) ON DELETE CASCADE,
     CONSTRAINT fk_history_year FOREIGN KEY (academic_year_id) REFERENCES `academic_sessions` (id) ON DELETE RESTRICT,
     CONSTRAINT fk_history_class FOREIGN KEY (class_id) REFERENCES `classes` (id) ON DELETE RESTRICT,
     CONSTRAINT fk_history_section_class FOREIGN KEY (section_id, class_id) REFERENCES `sections` (id, class_id) ON DELETE RESTRICT,
@@ -303,9 +305,7 @@ CREATE TABLE
     group_id BIGINT UNSIGNED NULL,
     section_key BIGINT UNSIGNED GENERATED ALWAYS AS (IFNULL (section_id, 0)) STORED,
     group_key BIGINT UNSIGNED GENERATED ALWAYS AS (IFNULL (group_id, 0)) STORED,
-    status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3, 4, 5)),
-    remarks VARCHAR(255) NULL,
-    marked_by BIGINT UNSIGNED NOT NULL,
+    status TINYINT UNSIGNED NOT NULL DEFAULT 1 CHECK (status IN (1, 2, 3, 4)),
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     UNIQUE KEY uq_attendance_student (attendance_id, student_history_id),
@@ -336,8 +336,7 @@ CREATE TABLE
       class_id,
       section_key,
       group_key
-    ) ON DELETE RESTRICT,
-    CONSTRAINT fk_records_admin FOREIGN KEY (marked_by) REFERENCES `admin` (id) ON DELETE RESTRICT
+    ) ON DELETE CASCADE
   ) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
 
 CREATE TABLE
@@ -495,7 +494,7 @@ CREATE TABLE
       class_id,
       section_key,
       group_key
-    ) ON DELETE RESTRICT,
+    ) ON DELETE CASCADE,
     CONSTRAINT fk_result_entered_by FOREIGN KEY (entered_by) REFERENCES `admin` (id) ON DELETE RESTRICT,
     CONSTRAINT fk_result_updated_by FOREIGN KEY (updated_by) REFERENCES `admin` (id) ON DELETE SET NULL,
     CHECK (written_marks >= 0),
@@ -556,7 +555,7 @@ CREATE TABLE
       class_id,
       section_key,
       group_key
-    ) ON DELETE RESTRICT,
+    ) ON DELETE CASCADE,
     CHECK (total_full_marks >= 0),
     CHECK (total_obtained_marks >= 0),
     CHECK (total_obtained_marks <= total_full_marks),

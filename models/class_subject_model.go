@@ -3,24 +3,28 @@ package models
 type Class struct {
 	ID        int64  `json:"id"`
 	Name      string `json:"name"`
+	Capacity  int    `json:"capacity"`
 	Status    int    `json:"status"`
 	CreatedAt int64  `json:"created_at"`
 	UpdatedAt int64  `json:"updated_at"`
 }
 
 type ClassCreateRequest struct {
-	Name   string `json:"name" validate:"required,max=100"`
-	Status *int   `json:"status" validate:"omitempty,oneof=1 2 3"`
+	Name     string `json:"name" validate:"required,max=100"`
+	Capacity *int   `json:"capacity" validate:"required,min=0,max=65535"`
+	Status   *int   `json:"status" validate:"omitempty,oneof=1 2 3"`
 }
 
 type ClassUpdateRequest struct {
-	Name *string `json:"name" validate:"required,max=100"`
+	Name     *string `json:"name" validate:"required,max=100"`
+	Capacity *int    `json:"capacity" validate:"required,min=0,max=65535"`
 }
 
 type Section struct {
 	ID        int64   `json:"id"`
 	ClassID   int64   `json:"class_id"`
 	Name      string  `json:"name"`
+	Capacity  int     `json:"capacity"`
 	Status    int     `json:"status"`
 	CreatedAt int64   `json:"created_at"`
 	UpdatedAt int64   `json:"updated_at"`
@@ -28,13 +32,15 @@ type Section struct {
 }
 
 type SectionCreateRequest struct {
-	ClassID int64  `json:"class_id" validate:"required,gt=0"`
-	Name    string `json:"name" validate:"required,max=50"`
-	Status  *int   `json:"status" validate:"omitempty,oneof=1 2 3"`
+	ClassID  int64  `json:"class_id" validate:"required,gt=0"`
+	Name     string `json:"name" validate:"required,max=50"`
+	Capacity *int   `json:"capacity" validate:"required,min=0,max=65535"`
+	Status   *int   `json:"status" validate:"omitempty,oneof=1 2 3"`
 }
 
 type SectionUpdateRequest struct {
-	Name *string `json:"name" validate:"required,max=50"`
+	Name     *string `json:"name" validate:"required,max=50"`
+	Capacity *int    `json:"capacity" validate:"required,min=0,max=65535"`
 }
 
 type Group struct {

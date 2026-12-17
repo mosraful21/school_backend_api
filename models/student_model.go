@@ -20,6 +20,7 @@ type Student struct {
 
 	HistoryID      *int64  `json:"history_id"`
 	AcademicYearID *int64  `json:"academic_year_id"`
+	AcademicYear   *string `json:"academic_year"`
 	ClassID        *int64  `json:"class_id"`
 	ClassName      *string `json:"class_name"`
 	SectionID      *int64  `json:"section_id"`

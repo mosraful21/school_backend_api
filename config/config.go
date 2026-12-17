@@ -29,11 +29,10 @@ const (
 	NoticeEvent   = 2
 	NoticeHoliday = 3
 
-	AttendancePresent  = 1
-	AttendanceAbsent   = 2
-	AttendanceLate     = 3
-	AttendanceLeave    = 4
-	AttendanceUnmarked = 5
+	AttendancePresent = 1
+	AttendanceAbsent  = 2
+	AttendanceLate    = 3
+	AttendanceLeave   = 4
 
 	AttendanceAccessAllowed = 1
 

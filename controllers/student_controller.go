@@ -36,6 +36,7 @@ const studentFrom = `
 		ORDER BY h2.academic_year_id DESC, h2.id DESC
 		LIMIT 1
 	)
+	LEFT JOIN academic_sessions y ON y.id = h.academic_year_id
 	LEFT JOIN classes c ON c.id = h.class_id
 	LEFT JOIN sections sec ON sec.id = h.section_id
 	LEFT JOIN ` + "`groups`" + ` g ON g.id = h.group_id
@@ -60,6 +61,7 @@ const studentSelect = `
 		s.updated_at,
 		h.id,
 		h.academic_year_id,
+		y.academic_year,
 		h.class_id,
 		c.name,
 		h.section_id,
@@ -88,6 +90,7 @@ func scanStudent(s rowScanner, u *models.Student) error {
 		&u.UpdatedAt,
 		&u.HistoryID,
 		&u.AcademicYearID,
+		&u.AcademicYear,
 		&u.ClassID,
 		&u.ClassName,
 		&u.SectionID,
@@ -1247,6 +1250,10 @@ func (c *StudentController) GetStudents(w http.ResponseWriter, r *http.Request) 
 	}
 
 	orderBy := utils.GetOrder(params.Sort, params.Order, allowedSort, "s.id")
+	if params.Sort == "class_id" {
+		// Keep each class in roll order across page boundaries, with unenrolled students last.
+		orderBy = " ORDER BY h.class_id IS NULL, " + strings.TrimPrefix(orderBy, " ORDER BY ") + ", h.roll_number ASC, s.id ASC"
+	}
 
 	listQuery := studentSelect + where + orderBy + ` LIMIT ? OFFSET ?`
 
@@ -1704,7 +1711,7 @@ func (c *StudentController) Delete(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		if isForeignKeyRestrict(err) {
 			utils.Error(w, http.StatusConflict,
-				"student has class history, attendance or exam records and cannot be deleted; set status to inactive instead")
+				"student is still referenced by other records and cannot be deleted")
 			return
 		}
 		utils.Error(w, http.StatusInternalServerError, "student delete failed")
